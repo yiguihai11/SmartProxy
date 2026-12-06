@@ -94,11 +94,13 @@
         </service>
 
         <!-- 控制中心磁贴:系统绑定(声明 BIND_QUICK_SETTINGS_TILE),不导出给其它 app。
-             标签/图标固定,运行态由 Tile.state + subtitle 反映。 -->
+             标签/图标固定,运行态由 Tile.state + subtitle 反映。图标是应用图标 S 标的
+             单色剪影(ic_tile_logo),SystemUI 会按开/关状态给磁贴图标统一染色,所以
+             彩色圆角底的原版 launcher 图标不能直接拿来用,会被染成一整块。 -->
         <service
             android:name=".QuickToggleService"
             android:exported="true"
-            android:icon="@drawable/ic_stat_vpn"
+            android:icon="@drawable/ic_tile_logo"
             android:label="@string/app_name"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>

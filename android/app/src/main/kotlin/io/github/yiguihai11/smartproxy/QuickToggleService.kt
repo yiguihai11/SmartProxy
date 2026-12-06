@@ -51,7 +51,7 @@ class QuickToggleService : TileService() {
     private fun renderTile(running: Boolean) {
         val tile = qsTile ?: return
         tile.state = if (running) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-        // 磁贴副标题(minSdk 31 原生支持);磁贴标签/图标由 manifest 固定为 app_name/白盾牌
+        // 磁贴副标题(minSdk 31 原生支持);磁贴标签/图标由 manifest 固定为 app_name/S 标单色剪影
         tile.subtitle = getString(
             if (running) R.string.tile_connected else R.string.tile_disconnected
         )

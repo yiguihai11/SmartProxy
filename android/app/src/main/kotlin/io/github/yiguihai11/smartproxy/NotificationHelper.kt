@@ -155,7 +155,7 @@ object NotificationHelper {
         }
 
         val content = Notification.Builder(context, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_stat_vpn)
+            .setSmallIcon(R.drawable.ic_tile_logo)
             .setContentTitle(title)
             .setContentText(contentText)
             .setStyle(Notification.BigTextStyle().bigText(bigDetailLines.joinToString("\n")))
@@ -217,7 +217,7 @@ object NotificationHelper {
             context.getString(R.string.notification_disconnected)
         }
         val builder = android.app.Notification.Builder(context, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_stat_vpn)
+            .setSmallIcon(R.drawable.ic_tile_logo)
             .setContentTitle(context.getString(R.string.app_name))
             .setContentText(content)
             .setAutoCancel(true)
