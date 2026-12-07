@@ -98,9 +98,12 @@
              单色剪影,SystemUI 会按开/关状态给磁贴图标统一染色,所以彩色圆角底的原版
              launcher 图标不能直接拿来用,会被染成一整块。
 
-             瓷贴图标用 ic_qs_logo(64dp 画布),不是通知用的 24dp ic_tile_logo:塞班式
-             磁贴(如 OriginOS)按 drawable 固有尺寸绘制、不会放大,24dp 位图只有系统图标
-             的三分之一大;64dp 的固有尺寸在各种磁贴里都接近系统图标的占位。 -->
+             磁贴图标用 ic_qs_logo,不是通知用的 ic_tile_logo。OriginOS 的 vivoqscenter
+             插件(VivoCustomTile.updateIconSupplierInState → toSuperDrawable →
+             VivoCustomTileUtils.drawSuperTileIcon)会把第三方磁贴图标先栅格化成
+             custom_tile_switcher_content_size(19dp)再居中贴进 56dp 磁贴,drawable
+             固有尺寸被完全无视;最终大小只由 PNG 里内容占画布的比例决定,所以画布
+             四周不能留透明边,内容必须满幅。 -->
         <service
             android:name=".QuickToggleService"
             android:exported="true"
