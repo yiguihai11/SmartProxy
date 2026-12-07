@@ -95,12 +95,16 @@
 
         <!-- 控制中心磁贴:系统绑定(声明 BIND_QUICK_SETTINGS_TILE),不导出给其它 app。
              标签/图标固定,运行态由 Tile.state + subtitle 反映。图标是应用图标 S 标的
-             单色剪影(ic_tile_logo),SystemUI 会按开/关状态给磁贴图标统一染色,所以
-             彩色圆角底的原版 launcher 图标不能直接拿来用,会被染成一整块。 -->
+             单色剪影,SystemUI 会按开/关状态给磁贴图标统一染色,所以彩色圆角底的原版
+             launcher 图标不能直接拿来用,会被染成一整块。
+
+             瓷贴图标用 ic_qs_logo(64dp 画布),不是通知用的 24dp ic_tile_logo:塞班式
+             磁贴(如 OriginOS)按 drawable 固有尺寸绘制、不会放大,24dp 位图只有系统图标
+             的三分之一大;64dp 的固有尺寸在各种磁贴里都接近系统图标的占位。 -->
         <service
             android:name=".QuickToggleService"
             android:exported="true"
-            android:icon="@drawable/ic_tile_logo"
+            android:icon="@drawable/ic_qs_logo"
             android:label="@string/app_name"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>
