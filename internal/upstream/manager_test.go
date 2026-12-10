@@ -638,28 +638,31 @@ func proxyHosts(proxies []*Proxy) []string {
 	return out
 }
 
-// TestOrderedProxies_LatencyColdStart 回归冷启动:节点还没测出延迟时,旧实现一律按
-// time.Hour 处理,于是**第一个**探到延迟的节点——哪怕它自己是 3s 这种烂数字——会压过所有
-// 还没测的节点,把冷启动窗口里每条新流的流量全吸走,直到其余节点的探测落地。
-// 未测量的节点必须用"已测量延迟的中位数"占位:没数据就不站队,既不插到已证实的快节点
-// 前面,也不会被打到一个已知很慢的节点后面。
+// TestOrderedProxies_LatencyColdStart 验证延迟为 0 的未测节点不插队:
+// - 全都没有实测延迟时,全体同分入带并轮转;
+// - 只要存在已测出延迟(>0)的节点,未测节点沉在所有已测节点之后作为降级备胎,不抢占首发位置。
 func TestOrderedProxies_LatencyColdStart(t *testing.T) {
 	m := newLatencyManager(t, "a", "b", "c")
-	// 只有 b 有实测延迟,而且是 3s 这种烂数字。
-	setCircuitLatency(m, "b", false, 3*time.Second)
-
-	// 中位数占位后三者同分(都是 3s),全部入带;首拍轮转起点为 0,稳定排序保持配置
-	// 顺序 —— 而不是把一个已知很慢的 b 顶到最前面。
-	want := []string{"a", "b", "c"}
-	if got := proxyHosts(m.orderedProxies()); !slices.Equal(got, want) {
-		t.Errorf("order = %v, want %v (a known-slow measured node must not jump ahead of unmeasured ones)", got, want)
+	// 全体都没有实测延迟:三者同分入带并轮转。
+	if got := proxyHosts(m.orderedProxies()); !slices.Equal(got, []string{"a", "b", "c"}) {
+		t.Errorf("all-unmeasured call 1 = %v, want [a b c]", got)
+	}
+	if got := proxyHosts(m.orderedProxies()); !slices.Equal(got, []string{"b", "c", "a"}) {
+		t.Errorf("all-unmeasured call 2 = %v, want [b c a]", got)
 	}
 
-	// 已证实的快节点仍然要排在未测量的前面:中位数只会把"没数据"摆到中间,不会让它
-	// 白捡第一。
+	// b 测出 3s 延迟:已证实可达的 b 排在未测的 [a, c] 前面,未测节点不插队。
+	setCircuitLatency(m, "b", false, 3*time.Second)
+	wantAfterB := []string{"b", "a", "c"}
+	if got := proxyHosts(m.orderedProxies()); !slices.Equal(got, wantAfterB) {
+		t.Errorf("order with b measured = %v, want %v (unmeasured nodes must stay behind measured ones)", got, wantAfterB)
+	}
+
+	// c 测出 30ms:快节点 c 排第一,已测的 b 排第二,未测的 a 保持在最后。
 	setCircuitLatency(m, "c", false, 30*time.Millisecond)
-	if got := m.orderedProxies()[0].Host; got != "c" {
-		t.Errorf("first = %s, want c (a proven-fast node still wins)", got)
+	wantAfterC := []string{"c", "b", "a"}
+	if got := proxyHosts(m.orderedProxies()); !slices.Equal(got, wantAfterC) {
+		t.Errorf("order with c measured = %v, want %v", got, wantAfterC)
 	}
 }
 
@@ -2902,6 +2905,70 @@ func TestManager_RemoveNodes_DoesNotReprobeSurvivingNodes(t *testing.T) {
 	progress := mgr.healthChecker.Progress()
 	if progress.Testing {
 		t.Errorf("expected health check not to be testing after node removal: %+v", progress)
+	}
+}
+
+func TestSetProviderProxies_StartsHealthCheckerFromSingleNodeAndPreservesUnverified(t *testing.T) {
+	closedAddr1 := startClosedListener(t)
+	closedAddr2 := startClosedListener(t)
+	closedAddr3 := startClosedListener(t)
+
+	mgr, err := NewManager(UpstreamConfig{
+		Strategy: "latency",
+		HealthCheck: config.HealthCheckConf{
+			Enabled:            true,
+			AutoDisableSingle:  true,
+			Interval:           60,
+			Timeout:            1,
+			TCPTimeoutMs:       500,
+			UDPTimeoutMs:       500,
+			FailuresThreshold:  2,
+			SuccessesThreshold: 1,
+			OpenCoolDown:       60,
+		},
+		Proxies: []ProxyEntry{
+			{Alias: "static-1", URL: "socks5://" + closedAddr1},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager failed: %v", err)
+	}
+	defer mgr.Stop()
+
+	if mgr.healthChecker.IsRunning() {
+		t.Fatal("expected HealthChecker initially stopped due to AutoDisableSingle with 1 static node")
+	}
+
+	// Simulate subscription restore adding multiple unverified nodes.
+	mgr.SetProviderProxies("sub:test", []ProxyEntry{
+		{Alias: "sub-node-1", URL: "socks5://" + closedAddr2, Provider: "sub:test"},
+		{Alias: "sub-node-2", URL: "socks5://" + closedAddr3, Provider: "sub:test"},
+	})
+
+	if !mgr.healthChecker.IsRunning() {
+		t.Fatal("expected SetProviderProxies to start HealthChecker once totalProxies > 1")
+	}
+
+	sub1 := mgr.FindProxy("sub-node-1")
+	sub2 := mgr.FindProxy("sub-node-2")
+	if sub1 == nil || sub2 == nil {
+		t.Fatal("expected sub nodes to exist")
+	}
+	// Manually pin sub2 down to make sure real manual pins are still preserved.
+	sub2.health.SetManualState(false)
+	// Ensure sub1 is StateOpen (either unverified or tripped) and unpinned.
+	sub1.health.SetInitialUnverified()
+
+	// Simulate a second provider update (e.g. lantern refresh) calling restoreManualPins.
+	mgr.SetProviderProxies("lantern", []ProxyEntry{
+		{Alias: "lantern-1", URL: "socks5://127.0.0.1:1089", Provider: "lantern"},
+	})
+
+	if sub1.health.IsAvailable() {
+		t.Fatal("expected unpinned StateOpen node to remain unavailable across SetProviderProxies (restoreManualPins must not reset StateOpen to StateClosed)")
+	}
+	if !sub2.health.IsManuallyDisabled() {
+		t.Fatal("expected manual disable pin on sub-node-2 to stay preserved")
 	}
 }
 

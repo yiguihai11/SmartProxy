@@ -382,3 +382,43 @@ func TestConnectDefault_ResilienceFallbackAllCircuitsOpen(t *testing.T) {
 	}
 	conn.Close()
 }
+
+func TestAcquireDNSUDP_FastHedgeWithinShortBudget(t *testing.T) {
+	hangPort, hangDone := startHangingAssociateTCP(t)
+	fdns, dnsPort := startFrameDNSServer(t)
+	goodPort, _ := startAssociateTCP(t, "standard", dnsPort)
+
+	t.Cleanup(hangDone)
+	t.Cleanup(func() { fdns.Close() })
+
+	// Production default: dialHedgeDelay == 0 (falls back to 1.5s for normal dials,
+	// 250ms for AcquireDNSUDP). With an 800ms DNS UDP budget, the second candidate must
+	// hedge and win well before the 800ms deadline expires.
+	m, err := NewManager(UpstreamConfig{
+		Proxies: []ProxyEntry{
+			{Alias: "hang", URL: fmt.Sprintf("socks5://127.0.0.1:%d", hangPort)},
+			{Alias: "good", URL: fmt.Sprintf("socks5://127.0.0.1:%d", goodPort)},
+		},
+		HealthCheck: config.HealthCheckConf{Enabled: false},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Stop)
+	m.healthCfg.UDPProbeDNS = fmt.Sprintf("127.0.0.1:%d", dnsPort)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	conn, err := m.AcquireDNSUDP(ctx, "1.1.1.1", 53)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("expected AcquireDNSUDP to hedge to healthy node within 800ms budget, got %v", err)
+	}
+	defer m.DiscardDNSUDP(conn)
+
+	if elapsed >= 700*time.Millisecond {
+		t.Errorf("AcquireDNSUDP took %v, expected fast hedge around %v", elapsed, defaultDNSHedgeDelay)
+	}
+}

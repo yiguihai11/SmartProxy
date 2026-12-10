@@ -394,7 +394,11 @@ func (m *Manager) restoreManualPins(states map[string]savedNodeState) {
 			}
 			if cp.pinned {
 				ph.SetManualState(cp.up)
-			} else {
+			} else if isPinned, _ := ph.ManualPin(); isPinned {
+				// Only clear an active manual pin (e.g. a newly constructed plugin or
+				// udp_in_tcp default-down pin when the alias was previously released to
+				// automatic). Never clear an already-unpinned circuit — that would wipe
+				// SetInitialUnverified() and live circuit-breaker state on provider syncs.
 				ph.ClearManualState()
 			}
 		}
@@ -402,6 +406,11 @@ func (m *Manager) restoreManualPins(states map[string]savedNodeState) {
 		restore(&p.udpHealth, state.pins[1], p.udpDefaultDriven())
 		restore(&p.v6Health, state.pins[2], p.tcpDefaultDriven())
 		restore(&p.v6UDPHealth, state.pins[3], p.udpDefaultDriven())
+	}
+	clearIfPinned := func(ph *ProxyHealth) {
+		if isPinned, _ := ph.ManualPin(); isPinned {
+			ph.ClearManualState()
+		}
 	}
 	for _, entry := range m.staticProxies {
 		if p := m.aliasMap[entry.Alias]; p != nil {
@@ -411,10 +420,10 @@ func (m *Manager) restoreManualPins(states map[string]savedNodeState) {
 				p.v6Health.SetManualState(false)
 				p.v6UDPHealth.SetManualState(false)
 			} else if entry.Enabled != nil && *entry.Enabled {
-				p.health.ClearManualState()
-				p.udpHealth.ClearManualState()
-				p.v6Health.ClearManualState()
-				p.v6UDPHealth.ClearManualState()
+				clearIfPinned(&p.health)
+				clearIfPinned(&p.udpHealth)
+				clearIfPinned(&p.v6Health)
+				clearIfPinned(&p.v6UDPHealth)
 			} else if state, ok := states[entry.Alias]; ok && state.configDisabled {
 				// Old config had disabled: true, and new config removed it
 				p.health.ClearManualState()
@@ -655,7 +664,11 @@ func (m *Manager) SetProviderProxies(provider string, entries []ProxyEntry) {
 	}
 
 	if m.healthChecker != nil {
-		m.healthChecker.SyncProxies(healthCfg, newProxies, providerNewNodes)
+		if m.healthChecker.IsRunning() {
+			m.healthChecker.SyncProxies(healthCfg, newProxies, providerNewNodes)
+		} else if healthCfg.Enabled && (!healthCfg.AutoDisableSingle || len(newProxies) > 1) {
+			m.healthChecker.Reload(healthCfg, newProxies)
+		}
 	}
 	if len(providerNewNodes) > 0 {
 		m.probeInitialGeoFor(providerNewNodes)
@@ -908,6 +921,7 @@ func (m *Manager) SelectProxy(ctx context.Context, targetIP string, targetPort i
 // 注: 若节点明确报错(RST/拒连), 代码已实现零等待即刻启动下一个, 无需等定时器。
 const (
 	defaultDialHedgeDelay     = 1500 * time.Millisecond
+	defaultDNSHedgeDelay      = 250 * time.Millisecond
 	defaultDialAttemptTimeout = 5 * time.Second
 	// defaultUDPVerifyTimeout 是真实流量路径给"未验证 raw 中继"做端到端 DNS 问答的上限:
 	// 碰运气回落的 raw 中继包丢进黑洞也无人应答,必须快速失败让选路换下一个候选。
@@ -1019,8 +1033,9 @@ func (m *Manager) ConnectDefaultFiltered(ctx context.Context, host string, port 
 			m.healthChecker.RecordFailure(p, err)
 		}
 	}
-	return m.hedgedDial(ctx, ll, candidates, "default proxy",
+	return m.hedgedDialWithDelay(ctx, ll, candidates, "default proxy",
 		fmt.Sprintf("all default upstream proxies failed to connect to %s:%d", host, port),
+		0,
 		func(ctx context.Context, p *Proxy) (net.Conn, error) {
 			return p.Connect(ctx, host, port)
 		},
@@ -1077,9 +1092,38 @@ func (m *Manager) hedgedDial(
 	onWin func(proxy *Proxy),
 	onFail func(proxy *Proxy, err error),
 ) (net.Conn, error) {
+	return m.hedgedDialWithDelay(ctx, ll, candidates, label, allFailedMsg, 0, dial, onWin, onFail)
+}
+
+func (m *Manager) hedgedDialWithDelay(
+	ctx context.Context,
+	ll *slog.Logger,
+	candidates []*Proxy,
+	label string,
+	allFailedMsg string,
+	overrideHedgeDelay time.Duration,
+	dial func(ctx context.Context, proxy *Proxy) (net.Conn, error),
+	onWin func(proxy *Proxy),
+	onFail func(proxy *Proxy, err error),
+) (net.Conn, error) {
 	hedgeDelay := m.dialHedgeDelay
 	if hedgeDelay <= 0 {
-		hedgeDelay = defaultDialHedgeDelay
+		if overrideHedgeDelay > 0 {
+			hedgeDelay = overrideHedgeDelay
+		} else {
+			hedgeDelay = defaultDialHedgeDelay
+			if deadline, ok := ctx.Deadline(); ok {
+				if remaining := time.Until(deadline); remaining > 0 && remaining <= 4*time.Second {
+					adaptive := remaining / 4
+					if adaptive < defaultDNSHedgeDelay {
+						adaptive = defaultDNSHedgeDelay
+					}
+					if adaptive < hedgeDelay {
+						hedgeDelay = adaptive
+					}
+				}
+			}
+		}
 	}
 	attemptTimeout := m.dialAttemptTimeout
 	if attemptTimeout <= 0 {
@@ -1277,17 +1321,16 @@ const (
 )
 
 // orderByLatency 排出 latency 策略的选路次序:先按实测延迟算候选带,带内轮转摊负载,
-// 带外按延迟当备胎,不可用的沉底。调用方持 m.mu 读锁;本函数只碰 st(原子字段)与传入
-// 的节点,不回调任何拿 m.mu 的函数。
+// 带外按延迟当备胎,未测节点(latency==0)排在已测节点之后,不可用的沉底。调用方持 m.mu 读锁;
+// 本函数只碰 st(原子字段)与传入的节点,不回调任何拿 m.mu 的函数。
 //
 // 三个设计点:
 //
-//  1. 冷启动。未测量(延迟为 0)的节点用"已测量延迟的中位数"占位(见 medianLatency):
-//     没数据就不站队,既不白插到已证实的快节点前面,也不会被丢到一个已知很慢的节点
-//     后面。全都没测量时全体同分、全在带内,首拍从配置顺序开始轮转——零信息时摊给所有
-//     人,比死撞配置第一个合理。
+//  1. 未测节点不插队。只要存在已测出实测延迟(>0)的节点,未测(latency==0)的节点不再用
+//     中位数占位混进高速候选带,而是放在所有已测节点之后作为降级备胎,防止未验证/半死节点
+//     抢占正常节点的首发位置;全都没有实测延迟时,全部同分入带并轮转分摊。
 //
-//  2. 候选带 + 带内轮转。延迟在最优值 1.5 倍(并有 20ms 加法地板)以内的节点组成候选
+//  2. 候选带 + 带内轮转。延迟在最优值 1.5 倍(并有 20ms 加法地板)以内的已测节点组成候选
 //     带,每建一条新连接用轮转指针在带内推进一格起点:正常情况下只有首位会真拨号,流量
 //     于是均摊到所有"差不多快"的节点,而不是压死最快的那一个。带外节点按延迟次序接在
 //     带后,作为对冲拨号的备胎;带内全灭时它们才轮得上。
@@ -1296,38 +1339,57 @@ const (
 //     集合乱跳,出口 IP 集合比死钉单点还难预测。所以进入用进入线、退出用更宽的退出线
 //     (再让 best/4,地板 20ms):带外的要够近才能进,带内的要真烂才被踢。
 func (m *Manager) orderByLatency(st *rotationState, t transport, peek bool) []*Proxy {
-	available := make([]*Proxy, 0, len(m.defaultProxies))
+	measured := make([]rankedProxy, 0, len(m.defaultProxies))
+	var unmeasured []*Proxy
 	var unavailable []*Proxy
 	for _, p := range m.defaultProxies {
-		if t.availableFor(p) {
-			available = append(available, p)
-		} else {
+		if !t.availableFor(p) {
 			unavailable = append(unavailable, p)
+			continue
+		}
+		if d := t.latencyOf(p); d > 0 {
+			measured = append(measured, rankedProxy{proxy: p, eff: d})
+		} else {
+			unmeasured = append(unmeasured, p)
 		}
 	}
-	if len(available) == 0 {
+	if len(measured) == 0 && len(unmeasured) == 0 {
 		// 全线不可用:忘掉旧候选带,原样返回让上层按配置顺序去撞(和 failover 一致)。
 		st.band.Store(nil)
 		return m.defaultProxies
 	}
 
-	placeholder := medianLatency(available, t)
-	ranked := make([]rankedProxy, len(available))
-	for i, p := range available {
-		ranked[i] = rankedProxy{proxy: p, eff: effectiveLatency(p, placeholder, t)}
+	if len(measured) == 0 {
+		// 全体可用节点都没有实测延迟:同分入带,按轮转分摊冷启动流量。
+		prev := st.band.Load()
+		if prev == nil || !sameBand(prev.members, unmeasured) {
+			st.band.Store(&bandSnapshot{members: unmeasured})
+		}
+		result := make([]*Proxy, 0, len(m.defaultProxies))
+		var start int
+		if peek {
+			start = rrPeek(st, len(unmeasured))
+		} else {
+			start = rrStart(st, len(unmeasured))
+		}
+		for i := range unmeasured {
+			result = append(result, unmeasured[(start+i)%len(unmeasured)])
+		}
+		return append(result, unavailable...)
 	}
-	// SliceStable + 有效延迟相同即同分,同分的保持配置顺序。
-	sort.SliceStable(ranked, func(i, j int) bool { return ranked[i].eff < ranked[j].eff })
 
-	best := ranked[0].eff
+	// SliceStable + 延迟相同即同分,同分的保持配置顺序。
+	sort.SliceStable(measured, func(i, j int) bool { return measured[i].eff < measured[j].eff })
+
+	best := measured[0].eff
 	enter := bandEnterCutoff(best)
 	leave := bandLeaveCutoff(best)
 	prev := st.band.Load()
 
 	// 带缘滞回:带外/新面孔够到进入线才进,上一拍在带内的烂过退出线才出。
 	// best 自己 eff 最小,必然入带,候选带永远非空。
-	band := make([]*Proxy, 0, len(ranked))
-	for _, r := range ranked {
+	band := make([]*Proxy, 0, len(measured))
+	for _, r := range measured {
 		if r.eff <= enter || (inSnapshot(prev, r.proxy) && r.eff <= leave) {
 			band = append(band, r.proxy)
 		}
@@ -1347,15 +1409,17 @@ func (m *Manager) orderByLatency(st *rotationState, t transport, peek bool) []*P
 	for i := range band {
 		result = append(result, band[(start+i)%len(band)])
 	}
-	// 带外成员按延迟次序接在后面当对冲备胎。band 是 ranked 的同序子列,双指针跳过即可。
+	// 带外已测成员按延迟次序接在后面当对冲备胎。band 是 measured 的同序子列,双指针跳过即可。
 	bi := 0
-	for _, r := range ranked {
+	for _, r := range measured {
 		if bi < len(band) && band[bi] == r.proxy {
 			bi++
 			continue
 		}
 		result = append(result, r.proxy)
 	}
+	// 未测出延迟的节点放在所有已测节点之后作为降级备胎,不可用的沉底。
+	result = append(result, unmeasured...)
 	return append(result, unavailable...)
 }
 
@@ -1405,29 +1469,7 @@ func sameBand(a, b []*Proxy) bool {
 	return true
 }
 
-// effectiveLatency 返回节点的实测延迟,没测过(0)时用 placeholder 占位。placeholder 由
-// medianLatency 给出,保证它只可能在"全体都没测过"时为 0——那种情况下全体同分。
-func effectiveLatency(p *Proxy, placeholder time.Duration, t transport) time.Duration {
-	if d := t.latencyOf(p); d > 0 {
-		return d
-	}
-	return placeholder
-}
 
-// medianLatency 取一组节点实测延迟的中位数,一个都没测过时返回 0。
-func medianLatency(proxies []*Proxy, t transport) time.Duration {
-	samples := make([]time.Duration, 0, len(proxies))
-	for _, p := range proxies {
-		if d := t.latencyOf(p); d > 0 {
-			samples = append(samples, d)
-		}
-	}
-	if len(samples) == 0 {
-		return 0
-	}
-	sort.Slice(samples, func(i, j int) bool { return samples[i] < samples[j] })
-	return samples[len(samples)/2]
-}
 
 func (m *Manager) Connect(ctx context.Context, host string, port int, domain string, engine *rules.Engine) (net.Conn, string) {
 	ll := trace.Log(ctx)
@@ -1512,7 +1554,8 @@ func (m *Manager) Connect(ctx context.Context, host string, port int, domain str
 
 func (m *Manager) AcquireDNSUDP(ctx context.Context, dnsHost string, dnsPort int) (net.Conn, error) {
 	return m.dnsUDPPool.Acquire(ctx, dnsHost, dnsPort, func(ctx context.Context, host string, port int) (net.Conn, error) {
-		return m.UDPAssociate(ctx, host, port, "", nil)
+		ll := trace.Log(ctx)
+		return m.defaultUDPAssociateFilteredWithHedge(ctx, ll, host, port, nil, defaultDNSHedgeDelay)
 	})
 }
 
@@ -1711,6 +1754,10 @@ func (m *Manager) defaultUDPAssociate(ctx context.Context, ll *slog.Logger, host
 }
 
 func (m *Manager) defaultUDPAssociateFiltered(ctx context.Context, ll *slog.Logger, host string, port int, filter *GeoFilter) (net.Conn, error) {
+	return m.defaultUDPAssociateFilteredWithHedge(ctx, ll, host, port, filter, 0)
+}
+
+func (m *Manager) defaultUDPAssociateFilteredWithHedge(ctx context.Context, ll *slog.Logger, host string, port int, filter *GeoFilter, hedgeDelay time.Duration) (net.Conn, error) {
 	if m.healthChecker != nil && !m.healthChecker.HasAnyUDPAvailable() {
 		select {
 		// 等 UDP 电路自己的就绪信号;TCP 先成功不该把 UDP 入口提前放行。
@@ -1830,7 +1877,7 @@ func (m *Manager) defaultUDPAssociateFiltered(ctx context.Context, ll *slog.Logg
 			m.healthChecker.RecordUDPFailure(p, err)
 		}
 	}
-	return m.hedgedDial(ctx, ll, candidates, "UDP proxy", "no default UDP proxy available", dial, onWin, onFail)
+	return m.hedgedDialWithDelay(ctx, ll, candidates, "UDP proxy", "no default UDP proxy available", hedgeDelay, dial, onWin, onFail)
 }
 
 // IPStackCapability encapsulates the TCP and UDP capability sub-groups for a single IP stack (IPv4 or IPv6).
