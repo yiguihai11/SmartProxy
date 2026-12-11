@@ -54,7 +54,7 @@ s, err := NewTUNStack(cfg.Stack, stackOpts)  // singtun.NewStack, 默认使用�
 要点：
 
 - `NewTUN` / `NewTUNStack` 是 `singtun.New` / `singtun.NewStack` 的别名（`handler.go` 底部 `var NewTUN = singtun.New; var NewTUNStack = singtun.NewStack`）。
-- **协议栈选择（gVisor 默认 / lwIP 推荐）**：`cfg.Stack` 默认值设为 `"gvisor"`（成熟稳固，移动端及全平台保持默认）；移动端强烈推荐使用全新实现的 `"lwip"`（极致轻量、零拷贝高吞吐、极低 GC 压力）；可选兼容支持 `"system"`、`"mixed"` 或实验性桌面 `"go"` 栈。如果传入空串 `""`，工程内部自动补全为 `"gvisor"` 保底。各协议栈详细吞吐、握手开销及选型分析见 [docs/performance.md](./performance.md#§6-协议栈基准测试与对比benchmark)。
+- **协议栈选择（gVisor 默认 / lwIP 推荐）**：`cfg.Stack` 默认值设为 `"gvisor"`（成熟稳固，移动端及全平台保持默认）；移动端强烈推荐使用全新实现的 `"lwip"`（极致轻量、零拷贝高吞吐、极低 GC 压力）；可选兼容支持 `"system"`、`"mixed"`。原实验性 `"go"` 栈已随 sing-tun 0.9.7 移除，旧配置会在校验阶段报错。如果传入空串 `""`，工程内部自动补全为 `"gvisor"` 保底。各协议栈详细吞吐、握手开销及选型分析见 [docs/performance.md](./performance.md#§6-协议栈基准测试与对比benchmark)。
 - **内存压力感知（MemoryPressure）**：通过 `StackOptions.MemoryPressure` 接口注入当前系统内存压力级别。在 Android 端联动 `ComponentCallbacks2.onTrimMemory`，在低内存时及时收缩 TCP 缓冲区以防被系统 OOM Killer 杀进程。
 - **透明重定向（AutoRedirect）**：`AutoRedirectMarkMode` 支持配合 Linux nftables 对打标流量自动重定向进 TUN。
 - **UDPTimeout/ICMPTimeout 必须非零**：sing-tun 的 UDP forwarder 在 `timeout == 0` 时内部 `udpnat.New` 会直接 panic（源码注释记录：此前漏设导致 TUN 无法启动）。本项目显式设为 `5min / 30s`。
@@ -239,7 +239,7 @@ nftables（inet smartproxy，type route output 链，只改 mark 不丢包）
 
 | 项目用法 | 库定义 | 备注 |
 | --- | --- | --- |
-| `NewTUNStack = singtun.NewStack` | `NewStack(stack string, options StackOptions) (Stack, error)`（`stack.go`） | 默认 `"gvisor"`；空串自动补全为 `"gvisor"`；可选 `"system"`、`"mixed"` 或 `"go"` |
+| `NewTUNStack = singtun.NewStack` | `NewStack(stack string, options StackOptions) (Stack, error)`（`stack.go`） | 默认 `"gvisor"`；空串自动补全为 `"gvisor"`；可选 `"system"`、`"mixed"`（`"go"` 已删除） |
 | `StackOptions{Context, Tun, TunOptions, Handler, MemoryPressure}` | `Handler Handler`, `MemoryPressure func() MemoryPressure`（`stack.go`） | `TUNHandler` 实现它；接入内存感知回调 |
 | `singtun.New(tunOpts)` | `New(options Options) (Tun, error)`，平台分文件（`tun_linux.go` / `tun_darwin.go` / `tun_windows.go` / `tun_other.go`） | Linux 打开 `/dev/net/tun`（`open()` + `TUNSETIFF`），需 root / CAP_NET_ADMIN |
 | `Options.FileDescriptor` | 非 0 时 `os.NewFile(uintptr(options.FileDescriptor), "tun")`（`tun_linux.go:64,74`） | fd 模式依据；fd 模式下 `Start()`/`unsetRoute` 等跳过 OS 配置 |

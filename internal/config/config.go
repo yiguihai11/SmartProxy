@@ -153,9 +153,9 @@ type AuthUserConf struct {
 	MaxDevices        int    `json:"max_devices,omitempty"`         // 0 or omitted = default 1 device; -1 = unlimited
 	TrafficLimitBytes int64  `json:"traffic_limit_bytes,omitempty"` // Quota in bytes. 0 = unlimited. e.g. 1073741824 = 1GB
 	TrafficLimitMB    int64  `json:"traffic_limit_mb,omitempty"`    // Convenience field in JSON: Quota in Megabytes (1024 * 1024 bytes)
-	ResetCycle        string `json:"reset_cycle,omitempty"`        // "daily", "monthly" (or "monthly:15"), "weekly" (or "weekly:1"), "none"/""
-	ResetDay          int    `json:"reset_day,omitempty"`          // Day of cycle: 1-31 for monthly (e.g. 15 = 15th of month), 1-7 for weekly (1=Mon..7=Sun)
-	AllowProxy        *bool  `json:"allow_proxy,omitempty"`        // nil or true = allowed to use proxy; false = direct only (all traffic + DNS direct)
+	ResetCycle        string `json:"reset_cycle,omitempty"`         // "daily", "monthly" (or "monthly:15"), "weekly" (or "weekly:1"), "none"/""
+	ResetDay          int    `json:"reset_day,omitempty"`           // Day of cycle: 1-31 for monthly (e.g. 15 = 15th of month), 1-7 for weekly (1=Mon..7=Sun)
+	AllowProxy        *bool  `json:"allow_proxy,omitempty"`         // nil or true = allowed to use proxy; false = direct only (all traffic + DNS direct)
 }
 
 // IsProxyAllowed returns true if the user is permitted to use proxy nodes.
@@ -535,7 +535,7 @@ type DNSConf struct {
 	// The same host may appear multiple times to attach both an IPv4 and an IPv6
 	// address. Edited by hand in the config file.
 	StaticRecords []StaticRecord `json:"static_records"`
-	Adblock       AdblockConf  `json:"adblock"`
+	Adblock       AdblockConf    `json:"adblock"`
 }
 
 // AdblockConf controls optional DNS-level advertising/tracker domain filtering.
@@ -975,9 +975,13 @@ func (c *Config) Validate() error {
 	}
 	if c.TUN.Enabled && c.TUN.Stack != "" {
 		switch c.TUN.Stack {
-		case "gvisor", "mixed", "system", "go", "lwip":
+		case "gvisor", "mixed", "system", "lwip":
+		case "go":
+			// sing-tun 0.9.7 起删除了 Go 用户态协议栈，旧配置里的 "go" 直连启动会报
+			// "unknown stack: go"。这里给出可操作的迁移提示，而不是一句泛泛的非法值。
+			errs = append(errs, "tun.stack 'go' is no longer supported: sing-tun removed the Go userspace stack, use 'gvisor', 'mixed', 'system', or 'lwip'")
 		default:
-			errs = append(errs, fmt.Sprintf("tun.stack must be one of 'gvisor', 'mixed', 'system', 'go', or 'lwip', got %q", c.TUN.Stack))
+			errs = append(errs, fmt.Sprintf("tun.stack must be one of 'gvisor', 'mixed', 'system', or 'lwip', got %q", c.TUN.Stack))
 		}
 	}
 	if c.DNS.Adblock.Enabled {
@@ -1295,4 +1299,3 @@ func IsValidAdblockDomain(d string) bool {
 	}
 	return labels >= 2 && labels <= 8
 }
-

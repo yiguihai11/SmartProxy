@@ -7,7 +7,6 @@ import (
 	"encoding/binary"
 	"net"
 	"net/netip"
-	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -22,8 +21,6 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/stretchr/testify/require"
-
-	"golang.org/x/sys/unix"
 
 	"smartproxy/internal/config"
 )
@@ -158,69 +155,6 @@ func TestGVisorStack_Verification(t *testing.T) {
 		t.Logf("gVisor SYN/ACK received successfully: flags=0x%02x len=%d", synAck[33], len(synAck))
 	case <-time.After(2 * time.Second):
 		t.Fatal("timeout waiting for SYN/ACK from gVisor")
-	}
-}
-
-func TestGoStack_Verification(t *testing.T) {
-	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM|unix.SOCK_NONBLOCK, 0)
-	require.NoError(t, err)
-	defer unix.Close(fds[0])
-	defer unix.Close(fds[1])
-
-	device, err := singtun.New(singtun.Options{
-		FileDescriptor: fds[0],
-		MTU:            1500,
-		Inet4Address: []netip.Prefix{
-			netip.MustParsePrefix("10.0.0.2/24"),
-		},
-	})
-	require.NoError(t, err)
-	defer device.Close()
-
-	bh := &benchHandler{}
-	s, err := singtun.NewStack("go", singtun.StackOptions{
-		Context: context.Background(),
-		Tun:     device,
-		TunOptions: singtun.Options{
-			MTU: 1500,
-			Inet4Address: []netip.Prefix{
-				netip.MustParsePrefix("10.0.0.2/24"),
-			},
-		},
-		Handler:     bh,
-		Logger:      logger.NOP(),
-		UDPTimeout:  time.Minute,
-		ICMPTimeout: time.Second,
-	})
-	require.NoError(t, err)
-	require.NoError(t, s.Start())
-	defer s.Close()
-
-	clientIP := net.IPv4(10, 0, 0, 2)
-	serverIP := net.IPv4(1, 2, 3, 4)
-	syn := testBuildIPv4TCP(clientIP, serverIP, 54321, 80, 1000, 0, 0x02, nil)
-
-	_, err = unix.Write(fds[1], syn)
-	require.NoError(t, err)
-
-	buf := make([]byte, 1500)
-	done := make(chan int)
-	go func() {
-		for {
-			n, errno := unix.Read(fds[1], buf)
-			if errno == nil && n > 0 {
-				done <- n
-				return
-			}
-			time.Sleep(2 * time.Millisecond)
-		}
-	}()
-
-	select {
-	case n := <-done:
-		t.Logf("Go stack SYN/ACK received: len=%d", n)
-	case <-time.After(2 * time.Second):
-		t.Fatal("timeout waiting for Go stack SYN/ACK")
 	}
 }
 
@@ -515,7 +449,7 @@ func (s *benchUDPStack) Close() {
 }
 
 // newBenchUDPStack 搭起某个栈的 UDP 基准环境。各分支与 docs/performance.md §6.1
-// 里原本逐栈重复的那五段搭建代码逐字一致,只是收拢到一处,让无背压与带背压两组用例
+// 里原本逐栈重复的那几段搭建代码逐字一致,只是收拢到一处,让无背压与带背压两组用例
 // 跑在完全相同的栈上。
 func newBenchUDPStack(b *testing.B, stackName string, ack *benchUDPAck) *benchUDPStack {
 	s := &benchUDPStack{}
@@ -534,38 +468,6 @@ func newBenchUDPStack(b *testing.B, stackName string, ack *benchUDPAck) *benchUD
 			})
 			gTun.ep.InjectInbound(header.IPv4ProtocolNumber, packetBuffer)
 			packetBuffer.DecRef()
-		}
-	case "go":
-		fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM|unix.SOCK_NONBLOCK, 0)
-		require.NoError(b, err)
-		s.closers = append(s.closers, func() { unix.Close(fds[0]) }, func() { unix.Close(fds[1]) })
-		device, err := singtun.New(singtun.Options{
-			FileDescriptor: fds[0],
-			MTU:            1500,
-			Inet4Address: []netip.Prefix{
-				netip.MustParsePrefix(inet4Address),
-			},
-		})
-		require.NoError(b, err)
-		s.closers = append(s.closers, func() { device.Close() })
-		tun = device
-		s.inject = func(pkt []byte) {
-			_, _ = unix.Write(fds[1], pkt)
-		}
-		s.injectBlocking = func(pkt []byte) {
-			// 窗口 64 远小于 socketpair 的缓冲(约 150 个包),正常跑不到 EAGAIN;
-			// 真撞上说明读端不动了,重试到一个上限就放弃,让出栈等待那边去报错,
-			// 而不是在这里挂死。
-			deadline := time.Now().Add(benchUDPStallTimeout)
-			for {
-				if _, err := unix.Write(fds[1], pkt); err != unix.EAGAIN {
-					return
-				}
-				if time.Now().After(deadline) {
-					return
-				}
-				runtime.Gosched()
-			}
 		}
 	case "lwip":
 		pTun := newPipeTun("bench_udp_lwip")
@@ -672,14 +574,12 @@ func runBenchUDP(b *testing.B, stackName string, backpressure bool) {
 
 // 无背压组:灌包不等出栈,测的是注入成本,保留下来作为对照。
 func BenchmarkStack_UDP_Throughput_gVisor(b *testing.B) { runBenchUDP(b, "gvisor", false) }
-func BenchmarkStack_UDP_Throughput_Go(b *testing.B)     { runBenchUDP(b, "go", false) }
 func BenchmarkStack_UDP_Throughput_lwIP(b *testing.B)   { runBenchUDP(b, "lwip", false) }
 func BenchmarkStack_UDP_Throughput_System(b *testing.B) { runBenchUDP(b, "system", false) }
 func BenchmarkStack_UDP_Throughput_Mixed(b *testing.B)  { runBenchUDP(b, "mixed", false) }
 
 // 带背压组:每批 64 个包,等这一批全部出栈到 handler 再发下一批。
 func BenchmarkStack_UDP_Backpressure_gVisor(b *testing.B) { runBenchUDP(b, "gvisor", true) }
-func BenchmarkStack_UDP_Backpressure_Go(b *testing.B)     { runBenchUDP(b, "go", true) }
 func BenchmarkStack_UDP_Backpressure_lwIP(b *testing.B)   { runBenchUDP(b, "lwip", true) }
 func BenchmarkStack_UDP_Backpressure_System(b *testing.B) { runBenchUDP(b, "system", true) }
 func BenchmarkStack_UDP_Backpressure_Mixed(b *testing.B)  { runBenchUDP(b, "mixed", true) }
@@ -744,94 +644,6 @@ func BenchmarkStack_TCP_Handshake_gVisor(b *testing.B) {
 			})
 			tun.ep.InjectInbound(header.IPv4ProtocolNumber, pb)
 			pb.DecRef()
-		}
-	}
-}
-
-func BenchmarkStack_TCP_Handshake_Go(b *testing.B) {
-	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM|unix.SOCK_NONBLOCK, 0)
-	require.NoError(b, err)
-	defer unix.Close(fds[0])
-	defer unix.Close(fds[1])
-
-	device, err := singtun.New(singtun.Options{
-		FileDescriptor: fds[0],
-		MTU:            1500,
-		Inet4Address: []netip.Prefix{
-			netip.MustParsePrefix("10.0.0.2/24"),
-		},
-	})
-	require.NoError(b, err)
-	defer device.Close()
-
-	bh := &benchHandler{
-		onTCP: func(conn net.Conn) {
-			conn.Close()
-		},
-	}
-
-	s, err := singtun.NewStack("go", singtun.StackOptions{
-		Context: context.Background(),
-		Tun:     device,
-		TunOptions: singtun.Options{
-			MTU: 1500,
-			Inet4Address: []netip.Prefix{
-				netip.MustParsePrefix("10.0.0.2/24"),
-			},
-		},
-		Handler:     bh,
-		Logger:      logger.NOP(),
-		UDPTimeout:  time.Minute,
-		ICMPTimeout: time.Second,
-	})
-	require.NoError(b, err)
-	require.NoError(b, s.Start())
-	defer s.Close()
-
-	clientIP := net.IPv4(10, 0, 0, 2)
-	serverIP := net.IPv4(1, 2, 3, 4)
-	_ = unix.SetNonblock(fds[1], false)
-	outCh := make(chan []byte, 1024)
-	go func() {
-		b := make([]byte, 1500)
-		pfd := []unix.PollFd{{Fd: int32(fds[1]), Events: unix.POLLIN}}
-		for {
-			_, err := unix.Poll(pfd, 1000)
-			if err != nil {
-				return
-			}
-			n, err := unix.Read(fds[1], b)
-			if err != nil {
-				continue
-			}
-			if n > 0 {
-				data := make([]byte, n)
-				copy(data, b[:n])
-				outCh <- data
-			}
-		}
-	}()
-
-	defer benchTeardownGuard(b)
-
-	b.ResetTimer()
-	b.ReportAllocs()
-
-	for i := 0; i < b.N; i++ {
-		// Use a fresh 4-tuple on every iteration. Reusing only 16 source ports
-		// can collide with the Go stack's still-closing TCP control blocks and
-		// make the benchmark fail for reasons unrelated to handshake cost.
-		clientPort := uint16(10000 + i)
-		syn := testBuildIPv4TCP(clientIP, serverIP, clientPort, 80, 1000, 0, 0x02, nil)
-		_, err := unix.Write(fds[1], syn)
-		if err != nil {
-			b.Fatalf("write syn error: %v", err)
-		}
-
-		select {
-		case <-outCh:
-		case <-time.After(1000 * time.Millisecond):
-			b.Fatalf("iter %d timeout waiting for TCP response", i)
 		}
 	}
 }

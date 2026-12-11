@@ -1161,11 +1161,20 @@ func TestValidate_TUNStack(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.TUN.Enabled = true
 
-	for _, valid := range []string{"gvisor", "mixed", "system", "go", "lwip", ""} {
+	for _, valid := range []string{"gvisor", "mixed", "system", "lwip", ""} {
 		cfg.TUN.Stack = valid
 		if err := cfg.Validate(); err != nil {
 			t.Errorf("expected stack %q to be valid, got: %v", valid, err)
 		}
+	}
+
+	// sing-tun 0.9.7 删掉了 Go 用户态栈（go 选项），旧配置必须收到明确的迁移提示。
+	cfg.TUN.Stack = "go"
+	err := cfg.Validate()
+	if err == nil {
+		t.Error("expected stack \"go\" to fail validation after the sing-tun upgrade")
+	} else if !strings.Contains(err.Error(), "no longer supported") {
+		t.Errorf("expected a migration hint for stack \"go\", got: %v", err)
 	}
 
 	cfg.TUN.Stack = "invalid_stack"
@@ -1231,8 +1240,8 @@ func TestAuthConf_MultiUser(t *testing.T) {
 		Users: []AuthUserConf{
 			{Username: "alice", Password: "alice-pass", MaxDevices: 2},
 			{Username: "bob", Password: "bob-pass", MaxDevices: 1},
-			{Username: "charlie", Password: "charlie-pass", MaxDevices: 0},  // 0 defaults to 1
-			{Username: "david", Password: "david-pass", MaxDevices: -1},     // -1 is unlimited
+			{Username: "charlie", Password: "charlie-pass", MaxDevices: 0}, // 0 defaults to 1
+			{Username: "david", Password: "david-pass", MaxDevices: -1},    // -1 is unlimited
 		},
 	}
 

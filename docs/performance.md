@@ -68,12 +68,13 @@ func (h *Handler) isDNSCleanAndPrefer(ctx, wire, qname) (out []byte, preferCache
 
 ## §6 TUN 协议栈特性与性能基准（Benchmark）
 
-SmartProxy 支持 5 种 TUN 协议栈实现，可在不同设备环境与权限要求下灵活选用：
+SmartProxy 支持 4 种 TUN 协议栈实现，可在不同设备环境与权限要求下灵活选用：
 - **`gvisor`（全平台默认）**：Google 开源的成熟用户态 Go 栈。并发多协程驱动，TCP 握手约 25 µs（云端）/ 52 µs（真机），全平台无需 CGO 编译即可运行，生态兼容性好，适合网页高频并发短连接场景。
 - **`lwip`（移动端推荐）**：轻量级 C 语言协议栈（Lightweight IP）。单连接内存开销极低（握手路径 345~490 B，约为 gVisor 的 1/5），TCP 建连与 `system`/`mixed` 同档（实测 ~2.2 µs 云端 / ~3.5 µs 真机），UDP 端到端吞吐在非 Root 栈中最高（真机达 448~492 MB/s，为 gVisor 的 1.5~2 倍），发包方向真·零拷贝且收发全链路 0 堆分配（0 allocs/op），非常适合 Android 客户端长期后台驻留防 OOM/LMK 杀进程。
 - **`system`**：利用 Linux 内核网络栈直接处理 TCP，性能强但需系统 root / `CAP_NET_ADMIN` 特权。
 - **`mixed`**：混合协议栈（TCP 走 System 内核栈，UDP 走 gVisor 用户态栈），需系统特权。
-- **`go`**：纯 Go 原生简易栈，主要用于开发参考与测试。
+
+> 原实验性 `go` 栈已随 sing-tun 0.9.7 删除，不再参与基准与选型。
 
 ### 实测基准数据对比
 
@@ -91,9 +92,9 @@ CGO_ENABLED=1 go test -tags "with_gvisor,with_lwip" -bench="BenchmarkStack_" -be
 
 > **测试场景**：向协议栈连续灌入 1400 字节标准 UDP 报文（`10.0.0.2:45678 → 8.8.8.8:53`，1500 MTU 内不分片），测到报文穿过协议栈被交回 handler 为止。列出单包端到端耗时 (ns/op)、按 1400 B/包折算的吞吐 (MB/s)、单包堆内存占用 (B/op) 与 Go 堆分配次数 (allocs/op)。
 >
-> **口径**：每批最多 64 个报文在途，等这一批**全部出栈**再发下一批，栈因此不会被灌爆。这个窗口远小于链路上任何一级内部缓冲（`pipeTun.readCh` 4096、gVisor channel endpoint 4096、lwIP `inputChan` 1024、`go` 栈 socketpair 约 150 包），栈没办法把耗时藏进队列；同步只在每批的首尾各一次，摊到 64 个包上可以忽略。同一用例把迭代数从 128 提到 8192，ns/op 只在 1.5 倍内波动 —— 对比文末对照表里无背压版本 85 倍的漂移。
+> **口径**：每批最多 64 个报文在途，等这一批**全部出栈**再发下一批，栈因此不会被灌爆。这个窗口远小于链路上任何一级内部缓冲（`pipeTun.readCh` 4096、gVisor channel endpoint 4096、lwIP `inputChan` 1024），栈没办法把耗时藏进队列；同步只在每批的首尾各一次，摊到 64 个包上可以忽略。同一用例把迭代数从 128 提到 8192，ns/op 只在 1.5 倍内波动 —— 对比文末对照表里无背压版本 85 倍的漂移。
 >
-> **表里包含什么**：注入开销按各栈自己的方式计入（`gvisor` 走 `InjectInbound`、`go` 走 socketpair 的 `unix.Write`、其余走 `tun.readCh`），handler 侧的读取对五个栈相同。所以这张表回答的是「一个报文走完这个栈要花多少时间」，不是纯协议栈内核的耗时。
+> **表里包含什么**：注入开销按各栈自己的方式计入（`gvisor` 走 `InjectInbound`、其余走 `tun.readCh`），handler 侧的读取对四个栈相同。所以这张表回答的是「一个报文走完这个栈要花多少时间」，不是纯协议栈内核的耗时。
 
 #### 环境 A：CI 云端测试环境 (Linux x86_64 4-Core)
 | 协议栈 | 架构分类 | 权限要求 | 单包耗时 (ns/op) | 吞吐 (MB/s) | 堆内存消耗 (B/op) | Go 堆分配 (allocs/op) |
@@ -102,7 +103,6 @@ CGO_ENABLED=1 go test -tags "with_gvisor,with_lwip" -bench="BenchmarkStack_" -be
 | **`lwip`** | 用户态 C 语言栈 (Lightweight IP) | **非 Root 兼容** | **1,680 ns** | **833 MB/s** | **718 B** | **0 allocs** |
 | **`gvisor`** | 用户态 Go 语言栈 (Google gVisor) | **非 Root 兼容** | 2,913 ns | 481 MB/s | 558 B | 3 allocs |
 | **`mixed`** | 混合栈 (Kernel TCP + gVisor UDP) | 需 Root | 3,086 ns | 454 MB/s | 474 B | 2 allocs |
-| **`go`** | 纯 Go 原生简易协议栈 | 需 Root | 4,087 ns | 343 MB/s | 4,808 B | 1 alloc |
 
 #### 环境 B：移动端真机测试环境 (Android ARM64 8-Core)
 | 协议栈 | 架构分类 | 权限要求 | 单包耗时 (ns/op) | 吞吐 (MB/s) | 堆内存消耗 (B/op) | Go 堆分配 (allocs/op) |
@@ -111,7 +111,6 @@ CGO_ENABLED=1 go test -tags "with_gvisor,with_lwip" -bench="BenchmarkStack_" -be
 | **`lwip`** | 用户态 C 语言栈 (Lightweight IP) | **非 Root 兼容** | **2,246~3,124 ns** | **448~623 MB/s** | **693~728 B** | **0 allocs** |
 | **`mixed`** | 混合栈 (Kernel TCP + gVisor UDP) | 需 Root | 4,392 ns | 319 MB/s | 620 B | 2 allocs |
 | **`gvisor`** | 用户态 Go 语言栈 (Google gVisor) | **非 Root 兼容** | 4,378 ns | 320 MB/s | 639 B | 3 allocs |
-| **`go`** | 纯 Go 原生简易协议栈 | 需 Root | 5,130 ns | 273 MB/s | 4,844 B | 1 alloc |
 
 > **数据分析与客观说明**：
 > - **`lwip` 在非 Root 栈中吞吐最高且达成 0 allocs**：真机上 `lwip` 在持续背压下稳定在 448 MB/s，常温单测峰值可达 **623 MB/s (2,246 ns)**（与特权 `system` 的 628 MB/s 齐平），稳居用户态非特权栈榜首（为 `gvisor` 的 1.5~2 倍）。经过全链路对象池化（`udpRecvBufferPool` + `udpSendReqPool`），单包堆内存开销从原先的 1,950 B 大幅下降至 **~693-728 B**（↓ 63%），且实现了 **0 allocs/op** 的纯零堆分配，彻底杜绝 GC 顿挫。
@@ -125,9 +124,9 @@ CGO_ENABLED=1 go test -tags "with_gvisor,with_lwip" -bench="BenchmarkStack_" -be
 | 环境 | 协议栈 | 无背压 (ns/op) | 折算吞吐 |
 | :--- | :--- | :--- | :--- |
 | A (CI) | `lwip` / `system` / `mixed` | 26.7 / 51.8 / 27.6 ns | 52.4 / 27.0 / 50.8 GB/s |
-| A (CI) | `gvisor` / `go` | 2,697 / 519.1 ns | 519 / 2,697 MB/s |
+| A (CI) | `gvisor` | 2,697 ns | 519 MB/s |
 | B (真机) | `lwip` / `system` / `mixed` | 32.8 / 33.8 / 299.5 ns | 42.7 / 41.3 / 4.7 GB/s |
-| B (真机) | `gvisor` / `go` | 10,539 / 3,794 ns | 133 / 369 MB/s |
+| B (真机) | `gvisor` | 10,539 ns | 133 MB/s |
 
 ### 2. TCP 握手开销对比 (`BenchmarkStack_TCP_Handshake`)
 
@@ -140,7 +139,6 @@ CGO_ENABLED=1 go test -tags "with_gvisor,with_lwip" -bench="BenchmarkStack_" -be
 | **`system`** | 主机内核原生协议栈 | 需 Root | **2,272 ns (~2.3 µs)** | 376 B | 5 allocs | 特权环境服务器极速转发 |
 | **`mixed`** | 混合栈 (Kernel TCP + gVisor UDP) | 需 Root | **2,392 ns (~2.4 µs)** | 374 B | 5 allocs | 特权环境服务器 |
 | **`gvisor`** | 用户态 Go 语言栈 (Google gVisor) | **非 Root 兼容** | **25,489 ns (~25.5 µs)** | 2,043 B | 27 allocs | **通用默认**：网页高频短连接并发建连迅速，纯 Go 无 CGO |
-| **`go`** | 纯 Go 原生简易协议栈 | 需 Root | 378,792 ns (~379 µs) | 527 B | 5 allocs | 开发测试参考 |
 
 #### 环境 B：移动端真机测试环境 (Android ARM64 8-Core)
 | 协议栈 | 架构分类 | 权限要求 | 握手耗时 (ns/op) | 堆内存消耗 (B/op) | Go 堆分配 (allocs/op) |
@@ -149,7 +147,6 @@ CGO_ENABLED=1 go test -tags "with_gvisor,with_lwip" -bench="BenchmarkStack_" -be
 | **`mixed`** | 混合栈 (Kernel TCP + gVisor UDP) | 需 Root | **3,250 ns (~3.3 µs)** | 376 B | 5 allocs |
 | **`lwip`** | 用户态 C 语言栈 (Lightweight IP) | **非 Root 兼容** | **3,484 ns (~3.5 µs)** | **482 B** | **5 allocs** |
 | **`gvisor`** | 用户态 Go 语言栈 (Google gVisor) | **非 Root 兼容** | **30,763 ns (~30.8 µs)** | 2,048 B | 27 allocs |
-| **`go`** | 纯 Go 原生简易协议栈 | 需 Root | 176,464 ns (~176 µs) | 5,867 B | 18 allocs |
 
 > **数据分析与客观说明**：
 > - **lwIP 建连表现极其抢眼**：在真机上由原先的 5.9 µs 进一步缩减至 **~3.5 µs**（云端 2.2 µs），与特权内核栈 `system` / `mixed` 基本齐平。连接建立之后单连接内存占用极小（345~490 B，约为 gVisor 的 1/4），GC 压力极低（5 次分配 vs 27 次分配）。
@@ -195,7 +192,6 @@ CGO_ENABLED=1 go test -tags "with_gvisor,with_lwip" -bench="BenchmarkStack_" -be
 - **握手用例不完成三次握手**：`BenchmarkStack_TCP_Handshake_*` 只注入 SYN 并等待 SYN/ACK，不含第三步 ACK。
 - **UDP 有两组用例，别混用**：§1 正文的带背压组（`BenchmarkStack_UDP_Backpressure_*`）才是各栈的 UDP 处理能力；文末对照表里的无背压组（`BenchmarkStack_UDP_Throughput_*`）测的是注入成本，MB/s 列不能用于栈间比较。
 - **带背压组的窗口是 64**：它回答的是「栈稳态下每包多少时间」，不是理论峰值吞吐；窗口取大取小都会让数字略变。另外每批的首尾各有一次同步（一批 64 个包摊一次），相对 1~12 µs 的单包处理可以忽略。
-- **`go` 栈的握手用例跑不了大迭代数**：把 `-benchtime` 提到 5000x，它会在第 2511 次迭代上报 `timeout waiting for TCP response`（用例每轮新建连接、只轮转 16 个源端口），因此握手数据一律取 500x。同理，§1 的 UDP 分组用 128x~8192x 验证过 N 无关性，但对外发布的值统一取 500x 以便与 CI 对照。
 - **数据来源与抖动**：环境 A 为 CI（commit `4e12271` 的运行）单次结果，同一用例不同 CI 运行的离散度可达 ~1.5 倍（lwIP 握手在两次运行里分别是 2.4 µs 与 3.6 µs）；环境 B 为 Android 真机 7 次运行的**中位数**，批内离散度 1.2~1.6 倍，不同批次之间可达 2~3 倍（受调度与 CPU 调频影响）。两端都看数量级即可，别读第三位有效数字。
 
 ## §7 检查清单（优化后验证）
