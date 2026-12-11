@@ -42,6 +42,12 @@ type ProxyHealth struct {
 	// but never move state — that is what makes per-circuit manual disable/enable sticky
 	// across health-check cycles. nil means fully automatic control.
 	manual *bool
+	// verified is set once a probe, an on-demand panel test, or real traffic success has
+	// confirmed this circuit works at least once. A never-verified circuit is kept Open
+	// (unavailable) so a fresh subscription node is never treated as usable before it has
+	// actually been tested. Recovery helpers (ResetFailures, resetAutoOpened,
+	// ClearManualState) must not turn it back into "available" without a real test.
+	verified bool
 }
 
 func (ph *ProxyHealth) Latency() time.Duration {
@@ -82,12 +88,53 @@ func (ph *ProxyHealth) SetManualState(available bool) {
 	}
 }
 
-// ClearManualState returns a circuit to automatic health-check control, starting from
-// closed (available). A real outage re-opens it on the next probe cycle.
+// ClearManualState returns a circuit to automatic health-check control. A circuit that
+// has been verified working starts closed (available); a never-verified one starts Open
+// with a zero openSince so the next probe runs immediately instead of the circuit being
+// silently treated as usable. A real outage re-opens a verified circuit on the next
+// probe cycle.
 func (ph *ProxyHealth) ClearManualState() {
 	ph.mu.Lock()
 	defer ph.mu.Unlock()
 	ph.manual = nil
+	ph.consecutiveFailures = 0
+	ph.consecutiveSuccesses = 0
+	ph.openSince = time.Time{}
+	if ph.verified {
+		ph.state = StateClosed
+	} else {
+		ph.state = StateOpen
+	}
+}
+
+// IsVerified reports whether this circuit has ever been confirmed working (probe,
+// on-demand panel test, or real traffic success). Recovery helpers use it to tell an
+// auto-opened (known-bad) circuit apart from one that was never tested at all.
+func (ph *ProxyHealth) IsVerified() bool {
+	ph.mu.RLock()
+	defer ph.mu.RUnlock()
+	return ph.verified
+}
+
+// MarkVerifiedSuccess records an on-demand panel test success: the circuit is verified,
+// its latency is refreshed, and (unless manually pinned) it is returned to closed so the
+// user's explicit "test" actually takes effect even while automatic health checks are
+// disabled. A pinned-down circuit stays down — the pin is the user's earlier decision.
+func (ph *ProxyHealth) MarkVerifiedSuccess(latency time.Duration) {
+	ph.mu.Lock()
+	defer ph.mu.Unlock()
+	ph.verified = true
+	ph.lastAttempt = time.Now()
+	if latency > 0 {
+		if ph.latency == 0 {
+			ph.latency = latency
+		} else {
+			ph.latency = (ph.latency*3 + latency) / 4
+		}
+	}
+	if ph.manual != nil {
+		return
+	}
 	ph.state = StateClosed
 	ph.consecutiveFailures = 0
 	ph.consecutiveSuccesses = 0
@@ -96,11 +143,13 @@ func (ph *ProxyHealth) ClearManualState() {
 
 // SetInitialUnverified sets the health state to StateOpen (unverified/closed circuit)
 // with openSince set to zero time so it is immediately eligible for probing without
-// waiting for an open cool-down period. Existing manual pins are preserved.
+// waiting for an open cool-down period. Existing manual pins and circuits that were
+// already verified working are left alone — a proven node must not be demoted to
+// "untested" on every config reload.
 func (ph *ProxyHealth) SetInitialUnverified() {
 	ph.mu.Lock()
 	defer ph.mu.Unlock()
-	if ph.manual != nil {
+	if ph.manual != nil || ph.verified {
 		return
 	}
 	ph.state = StateOpen
@@ -144,12 +193,15 @@ func (ph *ProxyHealth) ManualPin() (pinned, available bool) {
 // the recovery is deliberately short-lived. Manually pinned circuits — SetManualState(true)
 // force-up or SetManualState(false) force-down — are left untouched: the panel's one-click
 // "recover nodes" must never silently override an explicit user pin (e.g. the udp_in_tcp
-// TCP default). lastAttempt/latency are kept so the badge reads "up" right away instead of
-// "unknown" until the next probe. Returns whether anything was reset.
+// TCP default). Never-verified circuits are also left Open: they were not auto-opened by a
+// failed probe, they simply have not been tested yet, so one-click recovery must not turn
+// an untested node into an available one. lastAttempt/latency are kept so the badge reads
+// "up" right away instead of "unknown" until the next probe. Returns whether anything was
+// reset.
 func (ph *ProxyHealth) resetAutoOpened() bool {
 	ph.mu.Lock()
 	defer ph.mu.Unlock()
-	if ph.manual != nil || ph.state == StateClosed {
+	if ph.manual != nil || ph.state == StateClosed || !ph.verified {
 		return false
 	}
 	ph.state = StateClosed
@@ -163,11 +215,16 @@ func (ph *ProxyHealth) resetAutoOpened() bool {
 // Unlike resetAutoOpened (which only resets if StateOpen/StateHalfOpen), ResetFailures also
 // resets consecutiveFailures back to 0 even if the circuit was currently StateClosed,
 // preventing an accumulation of handover failures from tripping the breaker right after handover.
-// Manually disabled circuits (manual != nil && !*manual) are preserved.
+// Manually disabled circuits (manual != nil && !*manual) are preserved. Never-verified
+// circuits are left Open: a physical network handover is not evidence that an untested
+// node works, so it must go through the fresh-network probe instead of skipping the line.
 func (ph *ProxyHealth) ResetFailures() {
 	ph.mu.Lock()
 	defer ph.mu.Unlock()
 	if ph.manual != nil && !*ph.manual {
+		return
+	}
+	if !ph.verified {
 		return
 	}
 	ph.state = StateClosed
@@ -185,7 +242,8 @@ func (ph *ProxyHealth) IsAvailable() bool {
 type ProxyHealthSnapshot struct {
 	State                string        `json:"state"`
 	Available            bool          `json:"available"`
-	Manual               bool          `json:"manual"` // pinned by SetManualState, not moving with probes
+	Verified             bool          `json:"verified"` // confirmed working at least once; false means untested
+	Manual               bool          `json:"manual"`   // pinned by SetManualState, not moving with probes
 	Latency              time.Duration `json:"latency"`
 	ConsecutiveFailures  int           `json:"consecutive_failures"`
 	ConsecutiveSuccesses int           `json:"consecutive_successes"`
@@ -205,6 +263,7 @@ func (ph *ProxyHealth) Snapshot() ProxyHealthSnapshot {
 	s := ProxyHealthSnapshot{
 		State:                state,
 		Available:            ph.state == StateClosed,
+		Verified:             ph.verified,
 		Manual:               ph.manual != nil,
 		Latency:              ph.latency,
 		ConsecutiveFailures:  ph.consecutiveFailures,
@@ -226,6 +285,9 @@ func (ph *ProxyHealth) RestoreSnapshot(s ProxyHealthSnapshot) {
 	ph.latency = s.Latency
 	ph.consecutiveFailures = s.ConsecutiveFailures
 	ph.consecutiveSuccesses = s.ConsecutiveSuccesses
+	// A snapshot written before the verified flag existed simply restores as untested,
+	// which is the safe direction: the node gets probed again after start-up.
+	ph.verified = s.Verified
 	if s.Manual {
 		m := s.Available
 		ph.manual = &m
@@ -256,7 +318,112 @@ func (ph *ProxyHealth) RestoreSnapshot(s ProxyHealthSnapshot) {
 	}
 }
 
-const defaultProbeConcurrency = 5
+const (
+	// defaultProbeConcurrency is the conservative floor for small node sets.
+	defaultProbeConcurrency = 5
+	// autoProbeMaxConcurrency caps the auto-scaled probe concurrency. A full
+	// sweep takes about ceil(N/limit) probe timeouts; 16 keeps 100+ nodes under
+	// ~10s without firing an unreasonable number of TLS handshakes at once.
+	autoProbeMaxConcurrency = 16
+)
+
+// effectiveProbeConcurrency scales the probe worker cap with node count
+// (5 for <=20 nodes, up to 16 for >=64), so ProbeAll does not take
+// ceil(N/5) probe timeouts on large subscriptions.
+func effectiveProbeConcurrency(nodes int) int {
+	limit := (nodes + 3) / 4
+	if limit < defaultProbeConcurrency {
+		limit = defaultProbeConcurrency
+	}
+	if limit > autoProbeMaxConcurrency {
+		limit = autoProbeMaxConcurrency
+	}
+	return limit
+}
+
+// probeLimiter is a resizable concurrency limiter for probe workers. A channel
+// semaphore cannot be resized safely while probes are in flight: a holder that
+// releases after the channel is replaced would steal a slot from the new one.
+// The checker keeps one limiter for its lifetime and only changes the limit on
+// config hot reload or a subscription refresh.
+type probeLimiter struct {
+	mu       sync.Mutex
+	limit    int
+	inflight int
+	changed  chan struct{}
+}
+
+func newProbeLimiter(limit int) *probeLimiter {
+	l := &probeLimiter{changed: make(chan struct{})}
+	l.setLimit(limit)
+	return l
+}
+
+func (l *probeLimiter) setLimit(limit int) {
+	if limit < 1 {
+		limit = 1
+	}
+	if limit > autoProbeMaxConcurrency {
+		limit = autoProbeMaxConcurrency
+	}
+	l.mu.Lock()
+	if l.limit != limit {
+		l.limit = limit
+		l.wakeLocked()
+	}
+	l.mu.Unlock()
+}
+
+// wakeLocked closes the current waiter channel so every blocked acquire
+// re-checks the limit; it must be called with l.mu held.
+func (l *probeLimiter) wakeLocked() {
+	close(l.changed)
+	l.changed = make(chan struct{})
+}
+
+func (l *probeLimiter) acquire(ctx context.Context, stopCh <-chan struct{}) error {
+	if l == nil {
+		return nil
+	}
+	for {
+		l.mu.Lock()
+		if l.inflight < l.limit {
+			l.inflight++
+			l.mu.Unlock()
+			return nil
+		}
+		changed := l.changed
+		l.mu.Unlock()
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-stopCh:
+			return errors.New("health checker stopped")
+		}
+	}
+}
+
+func (l *probeLimiter) release() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	if l.inflight > 0 {
+		l.inflight--
+	}
+	l.wakeLocked()
+	l.mu.Unlock()
+}
+
+func (l *probeLimiter) getLimit() int {
+	if l == nil {
+		return defaultProbeConcurrency
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.limit
+}
 
 // HealthCheckProgress reports real-time batch probing progress.
 type HealthCheckProgress struct {
@@ -268,8 +435,13 @@ type HealthCheckProgress struct {
 }
 
 type HealthChecker struct {
-	mu        sync.RWMutex
-	running   bool
+	mu      sync.RWMutex
+	running bool
+	// runGen identifies the current probe run. It is bumped every time startLocked
+	// actually starts loops so watchers left over from a previous run (e.g. one that
+	// outlived Stop's 800ms grace period) can tell they are stale and must not close
+	// the new run's first-probe gates.
+	runGen    uint64
 	cfg       atomic.Pointer[config.HealthCheckConf]
 	allowIPv4 atomic.Bool
 	allowIPv6 atomic.Bool
@@ -279,7 +451,7 @@ type HealthChecker struct {
 	wg        *sync.WaitGroup
 	ctx       context.Context
 	cancel    context.CancelFunc
-	probeSem  chan struct{}
+	probeLim  *probeLimiter
 	// firstProbeDone 是"任意电路"的聚合闸门(任一探测成功或初始探测全部结束即关闭)。
 	// firstTCPProbeDone/firstUDPProbeDone 按电路分别关门:ConnectDefault 必须等 TCP 闸门,
 	// UDP ASSOCIATE 必须等 UDP 闸门。早期共用一个 firstProbeDone 时,checkProxy 先探 UDP
@@ -305,7 +477,7 @@ func NewHealthChecker(cfg config.HealthCheckConf, proxies []*Proxy) *HealthCheck
 		stopCh:            make(chan struct{}),
 		ctx:               ctx,
 		cancel:            cancel,
-		probeSem:          make(chan struct{}, defaultProbeConcurrency),
+		probeLim:          newProbeLimiter(effectiveProbeConcurrency(len(proxies))),
 		firstProbeDone:    make(chan struct{}),
 		firstTCPProbeDone: make(chan struct{}),
 		firstUDPProbeDone: make(chan struct{}),
@@ -430,15 +602,15 @@ func (hc *HealthChecker) startLocked() {
 	}
 
 	hc.running = true
+	hc.runGen++
+	gen := hc.runGen
 	if hc.ctx == nil || hc.ctx.Err() != nil {
 		hc.ctx, hc.cancel = context.WithCancel(context.Background())
 	}
 	if hc.stopCh == nil {
 		hc.stopCh = make(chan struct{})
 	}
-	if hc.probeSem == nil {
-		hc.probeSem = make(chan struct{}, defaultProbeConcurrency)
-	}
+	hc.syncProbeLimitLocked()
 	if hc.firstProbeDone == nil {
 		hc.firstProbeOnce = sync.Once{}
 		hc.firstProbeDone = make(chan struct{})
@@ -466,8 +638,14 @@ func (hc *HealthChecker) startLocked() {
 		initialWg.Wait()
 		// 所有节点的初始探测(TCP+UDP)都跑完了,三条闸门不管成败全部放行,
 		// 避免某种协议全军覆没时对应入口永远卡在 800ms 超时上。
-		hc.notifyAllFirstProbesDone()
-		hc.completeProgress()
+		// 只有本代 run 的 watcher 才有资格关闸门:上一代 run 可能因为 dial 卡死
+		// 拖过 Stop 的 800ms 宽限期,晚到的完成回调不能把新 run 的闸门提前打开。
+		hc.mu.Lock()
+		if hc.runGen == gen {
+			hc.notifyAllFirstProbesDoneLocked()
+			hc.completeProgressLocked()
+		}
+		hc.mu.Unlock()
 	})
 
 	hc.loops = make(map[*Proxy]chan struct{}, len(proxies))
@@ -483,7 +661,18 @@ func (hc *HealthChecker) startLocked() {
 	}
 }
 
-// Stop terminates the per-node check loops and waits for them to finish. It is idempotent
+// syncProbeLimitLocked re-derives the probe worker cap from the current node
+// count. Callers must hold hc.mu.
+func (hc *HealthChecker) syncProbeLimitLocked() {
+	limit := effectiveProbeConcurrency(len(hc.proxies))
+	if hc.probeLim == nil {
+		hc.probeLim = newProbeLimiter(limit)
+		return
+	}
+	hc.probeLim.setLimit(limit)
+}
+
+// Stop terminates the health check loop. It is idempotent
 // and concurrency-safe: calling Stop concurrently or repeatedly will not panic or deadlock.
 func (hc *HealthChecker) Stop() {
 	if hc == nil {
@@ -557,7 +746,7 @@ func (hc *HealthChecker) Reload(cfg config.HealthCheckConf, proxies []*Proxy) {
 	hc.proxies = proxies
 	hc.ctx, hc.cancel = context.WithCancel(context.Background())
 	hc.stopCh = make(chan struct{})
-	hc.probeSem = make(chan struct{}, defaultProbeConcurrency)
+	hc.syncProbeLimitLocked()
 	hc.firstProbeOnce = sync.Once{}
 	hc.firstProbeDone = make(chan struct{})
 	hc.firstTCPProbeOnce = sync.Once{}
@@ -578,6 +767,7 @@ func (hc *HealthChecker) SyncProxies(cfg config.HealthCheckConf, newAllProxies [
 
 	hc.cfg.Store(&cfg)
 	hc.proxies = newAllProxies
+	hc.syncProbeLimitLocked()
 
 	if !hc.running {
 		return
@@ -657,19 +847,9 @@ func (hc *HealthChecker) acquireProbeSem(ctx context.Context, stopCh <-chan stru
 		return nil
 	}
 	hc.mu.RLock()
-	sem := hc.probeSem
+	lim := hc.probeLim
 	hc.mu.RUnlock()
-	if sem == nil {
-		return nil
-	}
-	select {
-	case sem <- struct{}{}:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-stopCh:
-		return errors.New("health checker stopped")
-	}
+	return lim.acquire(ctx, stopCh)
 }
 
 func (hc *HealthChecker) releaseProbeSem() {
@@ -677,15 +857,20 @@ func (hc *HealthChecker) releaseProbeSem() {
 		return
 	}
 	hc.mu.RLock()
-	sem := hc.probeSem
+	lim := hc.probeLim
 	hc.mu.RUnlock()
-	if sem == nil {
-		return
+	lim.release()
+}
+
+// probeLimit reports the current probe worker cap (used for initial staggering).
+func (hc *HealthChecker) probeLimit() int {
+	if hc == nil {
+		return defaultProbeConcurrency
 	}
-	select {
-	case <-sem:
-	default:
-	}
+	hc.mu.RLock()
+	lim := hc.probeLim
+	hc.mu.RUnlock()
+	return lim.getLimit()
 }
 
 // closedChan 给 nil receiver 的调用方返回一个已关闭通道(无 checker 时不拦流量)。
@@ -939,7 +1124,10 @@ func (hc *HealthChecker) HasAnyUDPAvailable() bool {
 }
 
 // ProbeAll immediately triggers an asynchronous probe on all proxies, bypassing open cooldowns
-// to quickly re-evaluate node health. Probing concurrency is bounded by the probe worker semaphore.
+// (force=true) so a user-initiated or network-change re-probe really re-tests every node.
+// Probing concurrency is bounded by the adaptive probe limiter. It is a no-op when health
+// checks are disabled (or auto-disabled for a single node): probes whose results Record*
+// would discard are just wasted traffic.
 func (hc *HealthChecker) ProbeAll() {
 	if hc == nil {
 		return
@@ -950,6 +1138,15 @@ func (hc *HealthChecker) ProbeAll() {
 	parentCtx := hc.ctx
 	stopCh := hc.stopCh
 	hc.mu.RUnlock()
+	cfg := hc.cfg.Load()
+
+	// Respect the same disable rules as startLocked: probing when health checks are off
+	// (or auto-disabled for a single node) would burn traffic while Record* discards
+	// every result. A freshly constructed checker that has not started its loops yet is
+	// still allowed to probe (tests and initial warm-up rely on that).
+	if cfg == nil || !cfg.Enabled || (cfg.AutoDisableSingle && len(proxies) <= 1) {
+		return
+	}
 
 	if parentCtx == nil || stopCh == nil || len(proxies) == 0 {
 		return
@@ -964,7 +1161,7 @@ func (hc *HealthChecker) ProbeAll() {
 		proxy := p
 		safego.Go("upstream.health.probeOnNetworkChange", func() {
 			defer allWg.Done()
-			hc.checkProxyWithContext(parentCtx, stopCh, proxy)
+			hc.checkProxyWithContext(parentCtx, stopCh, proxy, true)
 			hc.recordProgressNodeDone(proxy)
 		})
 	}
@@ -980,10 +1177,11 @@ func (hc *HealthChecker) checkLoop(ctx context.Context, stopCh <-chan struct{}, 
 		defer wg.Done()
 	}
 
-	// Stagger initial delays: Proxy 0 starts at 0ms delay, 1-4 with 15ms delay per node.
-	// Nodes >= defaultProbeConcurrency wait naturally on the concurrency semaphore.
+	// Stagger initial delays: Proxy 0 starts at 0ms delay, the next ones with
+	// 15ms per node, so a large auto-scaled concurrency does not fire all probes
+	// in the same instant. Nodes beyond the current probe limit wait naturally.
 	var initialDelay time.Duration
-	if idx > 0 && idx < defaultProbeConcurrency {
+	if idx > 0 && idx < hc.probeLimit() {
 		initialDelay = time.Duration(idx*15) * time.Millisecond
 	}
 
@@ -1005,7 +1203,7 @@ func (hc *HealthChecker) checkLoop(ctx context.Context, stopCh <-chan struct{}, 
 		}
 	}
 
-	hc.checkProxyWithContext(ctx, stopCh, p)
+	hc.checkProxyWithContext(ctx, stopCh, p, false)
 	hc.recordProgressNodeDone(p)
 	if initialWg != nil {
 		initialWg.Done()
@@ -1041,7 +1239,7 @@ func (hc *HealthChecker) checkLoop(ctx context.Context, stopCh <-chan struct{}, 
 			continue
 		}
 
-		hc.checkProxyWithContext(ctx, stopCh, p)
+		hc.checkProxyWithContext(ctx, stopCh, p, false)
 	}
 }
 
@@ -1057,10 +1255,10 @@ func (hc *HealthChecker) checkProxy(p *Proxy) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	hc.checkProxyWithContext(ctx, stopCh, p)
+	hc.checkProxyWithContext(ctx, stopCh, p, false)
 }
 
-func (hc *HealthChecker) checkProxyWithContext(ctx context.Context, stopCh <-chan struct{}, p *Proxy) {
+func (hc *HealthChecker) checkProxyWithContext(ctx context.Context, stopCh <-chan struct{}, p *Proxy, force bool) {
 	if p == nil {
 		return
 	}
@@ -1087,14 +1285,14 @@ func (hc *HealthChecker) checkProxyWithContext(ctx context.Context, stopCh <-cha
 			wg.Add(1)
 			safego.Go("upstream.health.probeUDP", func() {
 				defer wg.Done()
-				hc.checkProxyUDPWithContext(ctx, stopCh, p)
+				hc.checkProxyUDPWithContext(ctx, stopCh, p, force)
 			})
 		}
 		if !p.health.IsManuallyDisabled() {
 			wg.Add(1)
 			safego.Go("upstream.health.probeTCP", func() {
 				defer wg.Done()
-				hc.checkProxyTCPWithContext(ctx, stopCh, p)
+				hc.checkProxyTCPWithContext(ctx, stopCh, p, force)
 			})
 		}
 	}
@@ -1103,7 +1301,7 @@ func (hc *HealthChecker) checkProxyWithContext(ctx context.Context, stopCh <-cha
 			wg.Add(1)
 			safego.Go("upstream.health.probeIPv6", func() {
 				defer wg.Done()
-				hc.checkProxyIPv6WithContext(ctx, stopCh, p)
+				hc.checkProxyIPv6WithContext(ctx, stopCh, p, force)
 			})
 		}
 	}
@@ -1250,10 +1448,10 @@ func (hc *HealthChecker) checkProxyIPv6(p *Proxy) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	hc.checkProxyIPv6WithContext(ctx, stopCh, p)
+	hc.checkProxyIPv6WithContext(ctx, stopCh, p, false)
 }
 
-func (hc *HealthChecker) checkProxyIPv6WithContext(parentCtx context.Context, stopCh <-chan struct{}, p *Proxy) {
+func (hc *HealthChecker) checkProxyIPv6WithContext(parentCtx context.Context, stopCh <-chan struct{}, p *Proxy, force bool) {
 	if p == nil {
 		return
 	}
@@ -1263,6 +1461,7 @@ func (hc *HealthChecker) checkProxyIPv6WithContext(parentCtx context.Context, st
 	cfg := hc.cfg.Load()
 
 	var innerWg sync.WaitGroup
+	probedTCP, probedUDP := false, false
 
 	if !p.v6Health.IsManuallyDisabled() {
 		p.v6Health.mu.RLock()
@@ -1271,12 +1470,13 @@ func (hc *HealthChecker) checkProxyIPv6WithContext(parentCtx context.Context, st
 		p.v6Health.mu.RUnlock()
 
 		shouldProbeTCP := true
-		if tcpState == StateOpen && cfg != nil {
+		if !force && tcpState == StateOpen && cfg != nil {
 			if time.Since(tcpOpenSince) < time.Duration(cfg.OpenCoolDown)*time.Second {
 				shouldProbeTCP = false
 			}
 		}
 		if shouldProbeTCP {
+			probedTCP = true
 			innerWg.Add(1)
 			safego.Go("upstream.health.probeV6TCP", func() {
 				defer innerWg.Done()
@@ -1299,12 +1499,13 @@ func (hc *HealthChecker) checkProxyIPv6WithContext(parentCtx context.Context, st
 		p.v6UDPHealth.mu.RUnlock()
 
 		shouldProbeUDP := true
-		if udpState == StateOpen && cfg != nil {
+		if !force && udpState == StateOpen && cfg != nil {
 			if time.Since(udpOpenSince) < time.Duration(cfg.OpenCoolDown)*time.Second {
 				shouldProbeUDP = false
 			}
 		}
 		if shouldProbeUDP {
+			probedUDP = true
 			innerWg.Add(1)
 			safego.Go("upstream.health.probeV6UDP", func() {
 				defer innerWg.Done()
@@ -1321,6 +1522,21 @@ func (hc *HealthChecker) checkProxyIPv6WithContext(parentCtx context.Context, st
 	}
 
 	innerWg.Wait()
+
+	// Derive the IPv6 capability only after both circuits finished probing. The probes
+	// used to write it from inside their goroutines, so a failing circuit could override
+	// the other circuit's just-reported success before RecordV6*Success had updated its
+	// latency (markV6*Failed treats a zero/unavailable sibling circuit as "both down").
+	// Resolving here makes the last write authoritative and race-free.
+	if (probedTCP || probedUDP) && !p.IsIPv6Pinned() {
+		tcpOK := p.v6Health.IsAvailable()
+		udpOK := p.SchemeSupportsUDP() && p.v6UDPHealth.IsAvailable()
+		if tcpOK || udpOK {
+			p.SetIPv6Capability(IPv6CapSupported)
+		} else {
+			p.SetIPv6Capability(IPv6CapUnsupported)
+		}
+	}
 }
 
 // ProbeIPv6 actively tests whether a proxy can route IPv6 traffic.
@@ -1635,10 +1851,12 @@ func (hc *HealthChecker) checkProxyTCP(p *Proxy) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	hc.checkProxyTCPWithContext(ctx, stopCh, p)
+	hc.checkProxyTCPWithContext(ctx, stopCh, p, false)
 }
 
-func (hc *HealthChecker) checkProxyTCPWithContext(parentCtx context.Context, stopCh <-chan struct{}, p *Proxy) {
+// checkProxyTCPWithContext probes the TCP circuit. force skips the open cool-down so an
+// explicit re-probe (ProbeAll/TriggerNodeReprobe) really re-tests tripped nodes.
+func (hc *HealthChecker) checkProxyTCPWithContext(parentCtx context.Context, stopCh <-chan struct{}, p *Proxy, force bool) {
 	// A manually-disabled TCP circuit is not probed, mirroring the UDP gate: the user (or
 	// the udp_in_tcp node default) pinned it down, so probing is wasted and, for udp_in_tcp
 	// nodes, would exercise the plaintext framed carrier that the pin is protecting against.
@@ -1654,7 +1872,7 @@ func (hc *HealthChecker) checkProxyTCPWithContext(parentCtx context.Context, sto
 	openSince := p.health.openSince
 	p.health.mu.RUnlock()
 
-	if state == StateOpen && cfg != nil {
+	if !force && state == StateOpen && cfg != nil {
 		if time.Since(openSince) < time.Duration(cfg.OpenCoolDown)*time.Second {
 			return
 		}
@@ -1686,10 +1904,12 @@ func (hc *HealthChecker) checkProxyUDP(p *Proxy) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	hc.checkProxyUDPWithContext(ctx, stopCh, p)
+	hc.checkProxyUDPWithContext(ctx, stopCh, p, false)
 }
 
-func (hc *HealthChecker) checkProxyUDPWithContext(parentCtx context.Context, stopCh <-chan struct{}, p *Proxy) {
+// checkProxyUDPWithContext probes the UDP circuit. force skips the open cool-down for
+// explicit re-probes, matching checkProxyTCPWithContext.
+func (hc *HealthChecker) checkProxyUDPWithContext(parentCtx context.Context, stopCh <-chan struct{}, p *Proxy, force bool) {
 	// A manually-disabled UDP circuit is not probed: the user (or the plugin-node default)
 	// pinned it down, so probing is wasted and, for plugin nodes, would defeat the "UDP
 	// down until the user releases it" intent. Releasing the circuit (action=auto) or
@@ -1705,7 +1925,7 @@ func (hc *HealthChecker) checkProxyUDPWithContext(parentCtx context.Context, sto
 	openSince := p.udpHealth.openSince
 	p.udpHealth.mu.RUnlock()
 
-	if state == StateOpen && cfg != nil {
+	if !force && state == StateOpen && cfg != nil {
 		if time.Since(openSince) < time.Duration(cfg.OpenCoolDown)*time.Second {
 			return
 		}
@@ -1929,6 +2149,7 @@ func (hc *HealthChecker) recordSuccess(p *Proxy, ph *ProxyHealth, circuit string
 	defer ph.mu.Unlock()
 
 	ph.lastAttempt = time.Now()
+	ph.verified = true
 	if latency > 0 {
 		if ph.latency == 0 {
 			ph.latency = latency

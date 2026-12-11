@@ -92,7 +92,7 @@ type Proxy struct {
 	// (e.g. ss://…@host:port#美国 洛杉矶), matching how shadowsocks-android names
 	// imported profiles. Empty when the URL has no fragment. Purely cosmetic —
 	// routing and identity use Scheme/Host/Port/Alias.
-	Name     string
+	Name string
 	// Alias is the configured alias or subscription name assigned to this proxy in Manager.
 	Alias    string
 	Scheme   ProxyScheme
@@ -261,7 +261,6 @@ func (p *Proxy) SetGeoInfo(countryCode, exitIP string) {
 		}
 	}
 }
-
 
 // SchemeSupportsUDP reports whether the upstream's protocol can carry UDP at all. This is a
 // static property of the scheme and never changes: only SOCKS5 / SOCKS5h / SS have a UDP

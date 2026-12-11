@@ -206,16 +206,23 @@ func (m *Manager) Reload(cfg UpstreamConfig) {
 	}
 	activeSB, newlyCreated := m.rebuildLocked()
 	newProxies := m.defaultProxies
+	// Swap the DNS UDP pool and chnroute under the lock: AcquireDNSUDP/ReleaseDNSUDP,
+	// HandleNetworkChange and the probe callback all read them from other goroutines.
+	// The old pool is closed outside the lock (Close takes the pool's own lock).
+	oldPool := m.dnsUDPPool
+	m.dnsUDPPool = NewUDPAssociatePool(4)
+	if cfg.Chnroute != nil {
+		m.chnroute = cfg.Chnroute
+	}
 	m.mu.Unlock()
 
 	if err := singbox.GlobalEngine().SyncOutbounds(activeSB); err != nil {
 		slog.Warn("failed to sync sing-box outbounds on reload", "error", err)
 	}
 
-	if m.dnsUDPPool != nil {
-		m.dnsUDPPool.Close()
+	if oldPool != nil {
+		oldPool.Close()
 	}
-	m.dnsUDPPool = NewUDPAssociatePool(4)
 
 	// newProxies are freshly built by rebuildFromConfig: their health is zero-value
 	// (StateClosed) apart from construction-time default pins, which set state and
@@ -228,9 +235,6 @@ func (m *Manager) Reload(cfg UpstreamConfig) {
 	// construction defaults.
 	m.restoreManualPins(pins)
 
-	if cfg.Chnroute != nil {
-		m.chnroute = cfg.Chnroute
-	}
 	if cfg.AllowIPv4 != nil {
 		m.allowIPv4.Store(*cfg.AllowIPv4)
 	}
@@ -242,9 +246,12 @@ func (m *Manager) Reload(cfg UpstreamConfig) {
 		m.healthChecker.SetOnNodeProbed(func(p *Proxy) {
 			m.checkAndRemoveCNNode(p)
 		})
-		if m.healthChecker.IsRunning() {
+		if m.healthChecker.IsRunning() && cfg.HealthCheck.Enabled {
 			m.healthChecker.SyncProxies(cfg.HealthCheck, newProxies, newlyCreated)
 		} else {
+			// Also covers turning health checks OFF at runtime: SyncProxies would only
+			// store the disabled config and leave the old loops running, while Reload
+			// stops them and startLocked() refuses to start a disabled checker.
 			m.healthChecker.Reload(cfg.HealthCheck, newProxies)
 		}
 	}
@@ -267,6 +274,7 @@ func (m *Manager) Stop() {
 	m.stopped = true
 	cancel := m.cancel
 	m.cancel = nil
+	pool := m.dnsUDPPool
 	m.mu.Unlock()
 
 	if cancel != nil {
@@ -275,8 +283,8 @@ func (m *Manager) Stop() {
 	if m.healthChecker != nil {
 		m.healthChecker.Stop()
 	}
-	if m.dnsUDPPool != nil {
-		m.dnsUDPPool.Close()
+	if pool != nil {
+		pool.Close()
 	}
 	_ = singbox.GlobalEngine().Close()
 }
@@ -522,16 +530,10 @@ func (m *Manager) rebuildLocked() (map[string]json.RawMessage, []*Proxy) {
 			proxy.Provider = entry.Provider
 			proxy.UDPInTCP = entry.UDPInTCP || proxy.UDPInTCP
 			proxy.applyUDPInTCPDefaults()
-			if m.healthCheckEnabledForProxiesLocked(len(allEntries)) {
-				proxy.health.SetInitialUnverified()
-				if proxy.SchemeSupportsUDP() {
-					proxy.udpHealth.SetInitialUnverified()
-				}
-				proxy.v6Health.SetInitialUnverified()
-				if proxy.SchemeSupportsUDP() {
-					proxy.v6UDPHealth.SetInitialUnverified()
-				}
-			}
+			// Initial unverified marking is deferred until the whole rebuild is done:
+			// the decision must be based on how many proxies actually survived (valid
+			// URL, unique alias, not CN), not on len(allEntries) which also counts
+			// empty-URL stubs, duplicates and nodes that get filtered below.
 			newlyCreated = append(newlyCreated, proxy)
 		}
 
@@ -606,6 +608,29 @@ func (m *Manager) rebuildLocked() (map[string]json.RawMessage, []*Proxy) {
 			})
 		}
 	}
+	// Mark every surviving circuit that has never been verified as unverified whenever
+	// health checks will actually run. This deliberately covers reused Proxy objects too,
+	// not just newlyCreated: an existing node whose health was never tested (e.g. created
+	// while health checks were off, or while a single node auto-disabled them) must not
+	// keep its zero-value StateClosed just because its URL was reused across a reload.
+	// SetInitialUnverified is a no-op for manual pins and for already-verified circuits,
+	// so a hot reload never demotes a proven node.
+	// startLocked() disables itself when there is a single proxy (AutoDisableSingle), so
+	// marking in that case would leave the only node permanently unavailable and push
+	// every connection through the emergency fallback.
+	if m.healthCheckEnabledForProxiesLocked(len(defaultProxies)) {
+		for _, proxy := range defaultProxies {
+			proxy.health.SetInitialUnverified()
+			if proxy.SchemeSupportsUDP() {
+				proxy.udpHealth.SetInitialUnverified()
+			}
+			proxy.v6Health.SetInitialUnverified()
+			if proxy.SchemeSupportsUDP() {
+				proxy.v6UDPHealth.SetInitialUnverified()
+			}
+		}
+	}
+
 	m.aliasMap = aliasMap
 	m.defaultProxies = defaultProxies
 	return activeSB, newlyCreated
@@ -664,7 +689,7 @@ func (m *Manager) SetProviderProxies(provider string, entries []ProxyEntry) {
 	}
 
 	if m.healthChecker != nil {
-		if m.healthChecker.IsRunning() {
+		if m.healthChecker.IsRunning() && healthCfg.Enabled {
 			m.healthChecker.SyncProxies(healthCfg, newProxies, providerNewNodes)
 		} else if healthCfg.Enabled && (!healthCfg.AutoDisableSingle || len(newProxies) > 1) {
 			m.healthChecker.Reload(healthCfg, newProxies)
@@ -1469,8 +1494,6 @@ func sameBand(a, b []*Proxy) bool {
 	return true
 }
 
-
-
 func (m *Manager) Connect(ctx context.Context, host string, port int, domain string, engine *rules.Engine) (net.Conn, string) {
 	ll := trace.Log(ctx)
 	result, selected := m.SelectProxy(ctx, host, port, domain, engine)
@@ -1553,18 +1576,38 @@ func (m *Manager) Connect(ctx context.Context, host string, port int, domain str
 }
 
 func (m *Manager) AcquireDNSUDP(ctx context.Context, dnsHost string, dnsPort int) (net.Conn, error) {
-	return m.dnsUDPPool.Acquire(ctx, dnsHost, dnsPort, func(ctx context.Context, host string, port int) (net.Conn, error) {
+	m.mu.RLock()
+	pool := m.dnsUDPPool
+	m.mu.RUnlock()
+	if pool == nil {
+		return nil, fmt.Errorf("dns udp pool is not initialized")
+	}
+	return pool.Acquire(ctx, dnsHost, dnsPort, func(ctx context.Context, host string, port int) (net.Conn, error) {
 		ll := trace.Log(ctx)
 		return m.defaultUDPAssociateFilteredWithHedge(ctx, ll, host, port, nil, defaultDNSHedgeDelay)
 	})
 }
 
 func (m *Manager) ReleaseDNSUDP(conn net.Conn) {
-	m.dnsUDPPool.Release(conn)
+	m.mu.RLock()
+	pool := m.dnsUDPPool
+	m.mu.RUnlock()
+	if pool != nil {
+		pool.Release(conn)
+	} else if conn != nil {
+		conn.Close()
+	}
 }
 
 func (m *Manager) DiscardDNSUDP(conn net.Conn) {
-	m.dnsUDPPool.Discard(conn)
+	m.mu.RLock()
+	pool := m.dnsUDPPool
+	m.mu.RUnlock()
+	if pool != nil {
+		pool.Discard(conn)
+	} else if conn != nil {
+		conn.Close()
+	}
 }
 
 func (m *Manager) UDPAssociate(ctx context.Context, host string, port int, domain string, engine *rules.Engine) (net.Conn, error) {
@@ -2567,10 +2610,10 @@ func (m *Manager) TestProxy(ctx context.Context, alias, protocol string) (time.D
 			latency, err = m.healthChecker.ProbeTCP(ctx, proxy)
 		}
 		if err == nil {
-			proxy.health.UpdateLatency(latency)
-			if m.healthChecker != nil {
-				m.healthChecker.RecordSuccess(proxy, latency)
-			}
+			// Apply the manual-test result directly: an explicit test must verify the
+			// circuit even while automatic health checks are disabled, where RecordSuccess
+			// would discard it.
+			proxy.health.MarkVerifiedSuccess(latency)
 		} else {
 			if m.healthChecker != nil {
 				m.healthChecker.RecordFailure(proxy, err)
@@ -2587,12 +2630,9 @@ func (m *Manager) TestProxy(ctx context.Context, alias, protocol string) (time.D
 			latency, err = dummyHC.ProbeUDP(ctx, proxy)
 		}
 		if err == nil {
-			proxy.udpHealth.UpdateLatency(latency)
+			proxy.udpHealth.MarkVerifiedSuccess(latency)
 			if proxy.CountryCode() == "" || proxy.ExitIPv4() == "" {
 				_ = discoverGeoViaUDP(ctx, proxy, false)
-			}
-			if m.healthChecker != nil {
-				m.healthChecker.RecordUDPSuccess(proxy, latency)
 			}
 		} else {
 			if m.healthChecker != nil {
@@ -2607,11 +2647,8 @@ func (m *Manager) TestProxy(ctx context.Context, alias, protocol string) (time.D
 			latency, err = dummyHC.ProbeIPv6(ctx, proxy)
 		}
 		if err == nil {
-			proxy.v6Health.UpdateLatency(latency)
+			proxy.v6Health.MarkVerifiedSuccess(latency)
 			proxy.SetIPv6Capability(IPv6CapSupported)
-			if m.healthChecker != nil {
-				m.healthChecker.RecordV6Success(proxy, latency)
-			}
 		} else {
 			if !proxy.v6UDPHealth.IsAvailable() || proxy.v6UDPHealth.Latency() == 0 {
 				proxy.SetIPv6Capability(IPv6CapUnsupported)
@@ -2631,13 +2668,10 @@ func (m *Manager) TestProxy(ctx context.Context, alias, protocol string) (time.D
 			latency, err = dummyHC.ProbeIPv6UDP(ctx, proxy)
 		}
 		if err == nil {
-			proxy.v6UDPHealth.UpdateLatency(latency)
+			proxy.v6UDPHealth.MarkVerifiedSuccess(latency)
 			proxy.SetIPv6Capability(IPv6CapSupported)
 			if proxy.CountryCode() == "" || proxy.ExitIPv6() == "" {
 				_ = discoverGeoViaUDP(ctx, proxy, true)
-			}
-			if m.healthChecker != nil {
-				m.healthChecker.RecordV6UDPSuccess(proxy, latency)
 			}
 		} else {
 			if !proxy.v6Health.IsAvailable() || proxy.v6Health.Latency() == 0 {

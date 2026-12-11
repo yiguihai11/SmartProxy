@@ -91,4 +91,18 @@ func (c *Config) applyDefaults() {
 	if c.Listen.AdminRefreshInterval <= 0 {
 		c.Listen.AdminRefreshInterval = 3
 	}
+	if hc := &c.Upstream.HealthCheck; hc.Enabled {
+		// health.go compares with >=, so an explicit 0 threshold would trip a circuit
+		// on its very first failure (and a negative cool-down disables back-off).
+		// Normalize impossible values back to the documented defaults.
+		if hc.FailuresThreshold <= 0 {
+			hc.FailuresThreshold = 2
+		}
+		if hc.SuccessesThreshold <= 0 {
+			hc.SuccessesThreshold = 1
+		}
+		if hc.OpenCoolDown < 0 {
+			hc.OpenCoolDown = 30
+		}
+	}
 }

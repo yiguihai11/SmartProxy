@@ -721,8 +721,13 @@ func TestAdmin_HealthProxyReleaseToAuto(t *testing.T) {
 	resp2.Body.Close()
 	first := data["proxies"].([]interface{})[0].(map[string]interface{})
 	health := first["health"].(map[string]interface{})
-	if !health["available"].(bool) || health["manual"].(bool) {
-		t.Error("expected tcp available and not manual after release to auto")
+	if health["manual"].(bool) {
+		t.Error("expected manual flag cleared after release to auto")
+	}
+	// Zero trust: this node was never tested, so releasing the pin must leave the circuit
+	// unavailable until a probe (or an explicit on-demand test) proves it works.
+	if health["available"].(bool) {
+		t.Error("an untested node must not become available just from release to auto")
 	}
 }
 func TestAdmin_HealthProxyBadCircuit(t *testing.T) {
@@ -2134,7 +2139,6 @@ func TestTLSDispatch_PlaintextAssetsAndHostPreservation(t *testing.T) {
 		t.Errorf("expected redirect to https://smartproxy.lan:9090/dashboard, got %q", loc)
 	}
 }
-
 
 func TestAdmin_AdblockAPI(t *testing.T) {
 	dir := t.TempDir()

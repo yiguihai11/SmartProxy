@@ -618,9 +618,8 @@ func TestReportDNSUDPError_TripsBreaker(t *testing.T) {
 	proxy := mgr.aliasMap["p1"]
 	mgr.mu.RUnlock()
 
-	// Reset to closed so we can test the trip
-	proxy.udpHealth.SetManualState(true)
-	proxy.udpHealth.ClearManualState()
+	// Verify the circuit (a successful UDP test) so we can test the trip from available.
+	proxy.udpHealth.MarkVerifiedSuccess(time.Millisecond)
 
 	if !proxy.IsUDPAvailable() {
 		t.Fatal("expected proxy UDP to be available initially")

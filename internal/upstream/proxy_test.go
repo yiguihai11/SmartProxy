@@ -2241,10 +2241,16 @@ func TestUDPInTCP_TCPDisabledByDefault_ManualRecovery(t *testing.T) {
 	if p.IsUDPOnly() {
 		t.Error("IsUDPOnly() after TCP enable = true, want false")
 	}
-	// Releasing to auto also recovers TCP (both circuits probe healthy on a fresh node).
+	// Releasing to auto on a never-verified circuit keeps TCP unavailable (untested) —
+	// zero trust: an explicit "auto" is not evidence the node works.
 	p.health.ClearManualState()
+	if got := p.EffectiveMode(); got != ModeUDPOnly {
+		t.Errorf("EffectiveMode after TCP auto on unverified node = %s, want %s", got, ModeUDPOnly)
+	}
+	// Once a real test succeeds the circuit becomes routable again.
+	p.health.MarkVerifiedSuccess(time.Millisecond)
 	if got := p.EffectiveMode(); got != ModeTCPAndUDP {
-		t.Errorf("EffectiveMode after TCP auto = %s, want %s", got, ModeTCPAndUDP)
+		t.Errorf("EffectiveMode after verified TCP test = %s, want %s", got, ModeTCPAndUDP)
 	}
 	// Dynamic derivation still holds: TCP manually down while UDP up → udp_only.
 	p.health.SetManualState(false)
@@ -2651,4 +2657,3 @@ func TestProxy_DualStackExitIPs(t *testing.T) {
 		t.Fatalf("SetExitIPv4 must reject IPv6, got %q", pInvalid.ExitIPv4())
 	}
 }
-

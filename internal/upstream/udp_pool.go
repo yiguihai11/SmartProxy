@@ -27,6 +27,10 @@ type UDPAssociatePool struct {
 	mu      sync.Mutex
 	conns   []*poolEntry
 	maxSize int
+	// closed marks the pool as retired. Manager.Reload swaps in a fresh pool while
+	// in-flight DNS queries may still call Release on this one; without the flag a
+	// released connection would be appended to a pool nobody will ever Close again.
+	closed bool
 }
 
 func NewUDPAssociatePool(maxSize int) *UDPAssociatePool {
@@ -48,6 +52,10 @@ func (p *UDPAssociatePool) Acquire(
 	ll := trace.Log(ctx)
 	for i := 0; i < 10; i++ {
 		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return provider(ctx, host, port)
+		}
 		if n := len(p.conns); n > 0 {
 			entry := p.conns[n-1]
 			p.conns = p.conns[:n-1]
@@ -100,6 +108,11 @@ func (p *UDPAssociatePool) Release(conn net.Conn) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	if p.closed {
+		conn.Close()
+		return
+	}
+
 	if len(p.conns) < p.maxSize {
 		p.conns = append(p.conns, &poolEntry{
 			conn:      conn,
@@ -124,6 +137,10 @@ func (p *UDPAssociatePool) Close() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	if p.closed {
+		return
+	}
+	p.closed = true
 	for _, entry := range p.conns {
 		entry.conn.Close()
 	}

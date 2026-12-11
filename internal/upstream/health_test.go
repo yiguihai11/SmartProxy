@@ -76,10 +76,12 @@ func TestSetManualState_Snapshot(t *testing.T) {
 
 func TestResetAutoOpened(t *testing.T) {
 	// Auto-opened by probe failures (no manual pin) → resets to closed/available.
+	// verified=true: an auto-open implies the circuit was proven working at least once.
 	ph := &ProxyHealth{}
 	ph.state = StateOpen
 	ph.consecutiveFailures = 2
 	ph.openSince = time.Now()
+	ph.verified = true
 	if !ph.resetAutoOpened() {
 		t.Fatal("expected auto-open circuit to be reported as reset")
 	}
@@ -97,8 +99,20 @@ func TestResetAutoOpened(t *testing.T) {
 	// Half-open auto → also reset.
 	phHalf := &ProxyHealth{}
 	phHalf.state = StateHalfOpen
+	phHalf.verified = true
 	if !phHalf.resetAutoOpened() || !phHalf.IsAvailable() {
 		t.Error("half-open circuit should reset to available")
+	}
+
+	// Never-verified circuit (unverified subscription node) is NOT an auto-open:
+	// one-click recovery must not turn it into an available node.
+	unverified := &ProxyHealth{}
+	unverified.SetInitialUnverified()
+	if unverified.resetAutoOpened() {
+		t.Error("never-verified circuit must not be reported as reset")
+	}
+	if unverified.IsAvailable() {
+		t.Error("never-verified circuit must stay unavailable after reset")
 	}
 
 	// Manually pinned circuits are never touched, whichever way they are pinned.
@@ -428,6 +442,7 @@ func TestProxyHealth_ResetFailures(t *testing.T) {
 		state:               StateOpen,
 		consecutiveFailures: 5,
 		openSince:           time.Now(),
+		verified:            true,
 	}
 	ph.ResetFailures()
 	if ph.state != StateClosed {
@@ -453,6 +468,7 @@ func TestProxyHealth_ResetFailures(t *testing.T) {
 	phClosed := &ProxyHealth{
 		state:               StateClosed,
 		consecutiveFailures: 2,
+		verified:            true,
 	}
 	phClosed.ResetFailures()
 	if phClosed.state != StateClosed {
@@ -460,6 +476,17 @@ func TestProxyHealth_ResetFailures(t *testing.T) {
 	}
 	if phClosed.consecutiveFailures != 0 {
 		t.Fatalf("expected 0 consecutive failures, got %d", phClosed.consecutiveFailures)
+	}
+
+	// 4. A never-verified circuit is NOT made available by a network handover.
+	unverified := &ProxyHealth{}
+	unverified.SetInitialUnverified()
+	unverified.ResetFailures()
+	if unverified.IsAvailable() {
+		t.Fatal("network handover must not turn an unverified circuit into available")
+	}
+	if unverified.IsVerified() {
+		t.Fatal("network handover must not verify a circuit")
 	}
 }
 
@@ -753,7 +780,6 @@ func TestDeadNodeCircuitBreakerAndSchemeIsolation(t *testing.T) {
 		t.Fatalf("expected IsAvailable() to be true after recovery")
 	}
 
-
 	// 3. Verify non-UDP proxy schemes never report UDP available
 	for _, scheme := range []ProxyScheme{SchemeHTTP, SchemeHTTPS, SchemeSOCKS4} {
 		np := &Proxy{
@@ -950,9 +976,9 @@ func TestHealthChecker_TimeoutsAndProgress(t *testing.T) {
 		t.Errorf("expected udpTimeout 800ms, got %v", lat)
 	}
 
-	// 3. Concurrency limit is 5
-	if cap(hcDefault.probeSem) != 5 {
-		t.Errorf("expected probeSem cap 5, got %d", cap(hcDefault.probeSem))
+	// 3. Probe concurrency floor is 5 when no node count drives auto scaling
+	if got := hcDefault.probeLimit(); got != defaultProbeConcurrency {
+		t.Errorf("expected default probe concurrency %d, got %d", defaultProbeConcurrency, got)
 	}
 
 	// 4. Progress tracking
@@ -1021,6 +1047,201 @@ func TestHealthChecker_SyncProxiesIncremental(t *testing.T) {
 	}
 }
 
+func TestEffectiveProbeConcurrency(t *testing.T) {
+	tests := []struct {
+		name  string
+		nodes int
+		want  int
+	}{
+		{"empty", 0, 5},
+		{"small", 20, 5},
+		{"medium", 24, 6},
+		{"large", 100, 16},
+		{"huge", 1000, 16},
+	}
+	for _, tt := range tests {
+		if got := effectiveProbeConcurrency(tt.nodes); got != tt.want {
+			t.Errorf("%s: nodes=%d want %d, got %d", tt.name, tt.nodes, tt.want, got)
+		}
+	}
+}
 
+func TestProbeLimiter_ResizeAndWake(t *testing.T) {
+	lim := newProbeLimiter(1)
+	ctx := context.Background()
+	if err := lim.acquire(ctx, nil); err != nil {
+		t.Fatalf("first acquire: %v", err)
+	}
 
+	// At the limit: the second acquire must block.
+	blocked := make(chan error, 1)
+	go func() { blocked <- lim.acquire(ctx, nil) }()
+	select {
+	case err := <-blocked:
+		t.Fatalf("acquire should block at the limit, got %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
 
+	// Raising the limit wakes waiters that are already blocked.
+	lim.setLimit(2)
+	select {
+	case err := <-blocked:
+		if err != nil {
+			t.Fatalf("acquire after setLimit: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("setLimit did not wake a blocked acquirer")
+	}
+
+	lim.release()
+	lim.release()
+
+	// Lowering the limit is observed by the next acquire.
+	lim.setLimit(1)
+	if err := lim.acquire(ctx, nil); err != nil {
+		t.Fatalf("acquire at shrunken limit: %v", err)
+	}
+	limitCtx, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+	defer cancel()
+	if err := lim.acquire(limitCtx, nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("acquire over shrunken limit: got %v, want deadline exceeded", err)
+	}
+	lim.release()
+}
+
+// TestProbeAll_NoopWhenDisabled: health checks disabled must not generate probe
+// traffic at all — Record* discards the results anyway.
+func TestProbeAll_NoopWhenDisabled(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	accepted := make(chan struct{}, 1)
+	go func() {
+		if _, err := ln.Accept(); err == nil {
+			select {
+			case accepted <- struct{}{}:
+			default:
+			}
+		}
+	}()
+
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	p := &Proxy{Scheme: SchemeSOCKS5, Host: host, Port: port}
+
+	hc := NewHealthChecker(config.HealthCheckConf{Enabled: false, Timeout: 1}, []*Proxy{p})
+	hc.ProbeAll()
+
+	select {
+	case <-accepted:
+		t.Fatal("ProbeAll ran probes while health checks were disabled")
+	case <-time.After(150 * time.Millisecond):
+		// good: no probe traffic
+	}
+}
+
+// TestProbeAll_ForceBypassesOpenCoolDown: an explicit re-probe must re-test nodes that
+// are still inside their open cool-down, matching the documented ProbeAll contract.
+func TestProbeAll_ForceBypassesOpenCoolDown(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	accepted := make(chan struct{}, 8)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- struct{}{}
+			c.Close()
+		}
+	}()
+
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	p := &Proxy{Scheme: SchemeSOCKS5, Host: host, Port: port}
+
+	hc := NewHealthChecker(config.HealthCheckConf{
+		Enabled:            true,
+		Timeout:            1,
+		URL:                "http://example.com/generate_204",
+		FailuresThreshold:  1,
+		SuccessesThreshold: 1,
+		OpenCoolDown:       60,
+	}, []*Proxy{p})
+	defer hc.Stop()
+
+	// Trip the TCP circuit so its openSince is "now" and the 60s cool-down is active.
+	hc.recordFailure(p, &p.health, "tcp", errors.New("boom"))
+
+	hc.ProbeAll()
+
+	select {
+	case <-accepted:
+		// good: TCP probe ran despite the active cool-down
+	case <-time.After(time.Second):
+		t.Fatal("ProbeAll did not force a probe past the open cool-down")
+	}
+}
+
+func TestProxyHealth_ClearManualState_UnverifiedStaysOpen(t *testing.T) {
+	// Releasing a manual pin on a never-verified circuit must NOT make it available:
+	// the node still has to pass a real test before routing treats it as usable.
+	ph := &ProxyHealth{}
+	ph.SetInitialUnverified()
+	ph.SetManualState(false)
+	ph.ClearManualState()
+	if ph.IsAvailable() {
+		t.Fatal("released, never-verified circuit must stay unavailable")
+	}
+	if ph.IsVerified() {
+		t.Fatal("releasing a pin must not mark the circuit verified")
+	}
+	if _, ok := ph.ManualPin(); ok {
+		t.Fatal("manual pin should be cleared")
+	}
+
+	// A verified circuit goes back to closed/available as before.
+	ph.MarkVerifiedSuccess(time.Millisecond)
+	ph.SetManualState(false)
+	ph.ClearManualState()
+	if !ph.IsAvailable() {
+		t.Fatal("released, verified circuit should be available")
+	}
+}
+
+func TestProxyHealth_MarkVerifiedSuccess(t *testing.T) {
+	ph := &ProxyHealth{}
+	ph.SetInitialUnverified()
+	if ph.IsAvailable() {
+		t.Fatal("fixture should start unavailable")
+	}
+
+	ph.MarkVerifiedSuccess(2 * time.Millisecond)
+	if !ph.IsVerified() {
+		t.Fatal("on-demand test success must verify the circuit")
+	}
+	if !ph.IsAvailable() {
+		t.Fatal("on-demand test success must close the circuit")
+	}
+	if ph.Latency() != 2*time.Millisecond {
+		t.Fatalf("latency = %v, want %v", ph.Latency(), 2*time.Millisecond)
+	}
+
+	// A pin-down is the user's explicit earlier decision and must survive the test.
+	pinned := &ProxyHealth{}
+	pinned.SetInitialUnverified()
+	pinned.SetManualState(false)
+	pinned.MarkVerifiedSuccess(time.Millisecond)
+	if pinned.IsAvailable() || !pinned.IsManuallyDisabled() {
+		t.Fatal("manual-down pin must survive an on-demand test success")
+	}
+	if !pinned.IsVerified() {
+		t.Fatal("the test still proves the circuit works; verified should be set")
+	}
+}

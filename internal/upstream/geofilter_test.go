@@ -157,4 +157,3 @@ func BenchmarkFilterProxiesByGeo_200Nodes(b *testing.B) {
 		_, _ = FilterProxiesByGeo(candidates, filter)
 	}
 }
-

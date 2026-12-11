@@ -1348,6 +1348,11 @@ func TestSetCircuitHealth_ReleaseToAuto(t *testing.T) {
 	}
 	defer m.dnsUDPPool.Close()
 
+	// A verified node (a real probe/test succeeded before) goes back to available.
+	verified := m.defaultProxies[0]
+	verified.health.MarkVerifiedSuccess(time.Millisecond)
+	verified.udpHealth.MarkVerifiedSuccess(time.Millisecond)
+
 	_ = m.SetCircuitHealth("ss-local", "both", "disable")
 	_ = m.SetCircuitHealth("ss-local", "both", "auto")
 
@@ -1362,6 +1367,38 @@ func TestSetCircuitHealth_ReleaseToAuto(t *testing.T) {
 		if info.Health.Manual || info.UDPHealth.Manual {
 			t.Error("expected manual flag cleared after release to auto")
 		}
+	}
+}
+
+// TestSetCircuitHealth_ReleaseToAuto_UnverifiedStaysUnavailable pins the zero-trust rule:
+// releasing a manual pin on a node that never passed a test must not make it routable.
+func TestSetCircuitHealth_ReleaseToAuto_UnverifiedStaysUnavailable(t *testing.T) {
+	m, err := NewManager(UpstreamConfig{
+		Strategy: "failover",
+		Proxies: []ProxyEntry{
+			{Alias: "ss-local", URL: "socks5://127.0.0.1:1081"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Stop()
+
+	p := m.defaultProxies[0]
+	_ = m.SetCircuitHealth("ss-local", "both", "disable")
+	_ = m.SetCircuitHealth("ss-local", "both", "auto")
+
+	if p.health.IsVerified() || p.udpHealth.IsVerified() {
+		t.Fatal("an on-demand release must not verify a circuit")
+	}
+	if p.health.IsAvailable() {
+		t.Fatal("released, never-verified TCP circuit must stay unavailable")
+	}
+	if p.udpHealth.IsAvailable() {
+		t.Fatal("released, never-verified UDP circuit must stay unavailable")
+	}
+	if _, pinned := p.health.ManualPin(); pinned {
+		t.Fatal("manual pin should be cleared")
 	}
 }
 
@@ -1488,10 +1525,12 @@ func TestManager_ResetAutoOpenedCircuits(t *testing.T) {
 	a, b := m.defaultProxies[0], m.defaultProxies[1]
 
 	// a: TCP auto-opened by probe failures; UDP manually disabled (user pin).
+	// verified=true mirrors reality: an auto-open can only follow a successful test.
 	a.health.mu.Lock()
 	a.health.state = StateOpen
 	a.health.consecutiveFailures = 2
 	a.health.openSince = time.Now()
+	a.health.verified = true
 	a.health.mu.Unlock()
 	a.udpHealth.SetManualState(false)
 
@@ -1499,6 +1538,7 @@ func TestManager_ResetAutoOpenedCircuits(t *testing.T) {
 	b.udpHealth.mu.Lock()
 	b.udpHealth.state = StateOpen
 	b.udpHealth.openSince = time.Now()
+	b.udpHealth.verified = true
 	b.udpHealth.mu.Unlock()
 	b.health.SetManualState(true)
 
@@ -1529,7 +1569,7 @@ func TestManager_UDPRoutingUsesUDPHealth(t *testing.T) {
 
 	m, err := NewManager(UpstreamConfig{
 		Strategy: "failover",
-		Proxies: []ProxyEntry{{Alias: "p1", URL: "socks5://" + mockAddr}},
+		Proxies:  []ProxyEntry{{Alias: "p1", URL: "socks5://" + mockAddr}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1870,15 +1910,18 @@ func TestManager_HandleNetworkChange(t *testing.T) {
 		t.Fatal("proxy p1 not found")
 	}
 
-	// Simulate failure on handover
+	// Simulate failure on handover. verified=true: handover recovery only applies to
+	// circuits that were proven working before; an untested node stays unverified.
 	p.health.mu.Lock()
 	p.health.state = StateOpen
 	p.health.consecutiveFailures = 4
+	p.health.verified = true
 	p.health.mu.Unlock()
 
 	p.udpHealth.mu.Lock()
 	p.udpHealth.state = StateOpen
 	p.udpHealth.consecutiveFailures = 4
+	p.udpHealth.verified = true
 	p.udpHealth.mu.Unlock()
 
 	// Put dummy connection in UDP pool
@@ -2335,10 +2378,12 @@ func TestCircuitBreaker_IPv6RecoveryAndManualEnable(t *testing.T) {
 
 	p := m.defaultProxies[0]
 
-	// 1. Simulate auto-opened circuit and unsupported capability
+	// 1. Simulate auto-opened circuit and unsupported capability.
+	// verified=true: an auto-open implies the circuit worked at least once.
 	p.v6Health.state = StateOpen
 	p.v6Health.consecutiveFailures = 5
 	p.v6Health.openSince = time.Now()
+	p.v6Health.verified = true
 	p.SetIPv6Capability(IPv6CapUnsupported)
 
 	if !p.IsIPv6Unsupported() {
@@ -2972,5 +3017,97 @@ func TestSetProviderProxies_StartsHealthCheckerFromSingleNodeAndPreservesUnverif
 	}
 }
 
+// TestManager_SingleValidProxyWithJunkEntriesStaysAvailable: the unverified marking
+// decision must be based on the number of proxies that survived the rebuild, not on
+// len(allEntries) — a junk entry (empty URL here) must not leave the only real node
+// permanently unavailable and push every connection through the emergency fallback.
+func TestManager_SingleValidProxyWithJunkEntriesStaysAvailable(t *testing.T) {
+	addr := startClosedListener(t)
 
+	mgr, err := NewManager(UpstreamConfig{
+		Strategy: "failover",
+		HealthCheck: config.HealthCheckConf{
+			Enabled:            true,
+			AutoDisableSingle:  true,
+			Interval:           60,
+			Timeout:            1,
+			FailuresThreshold:  2,
+			SuccessesThreshold: 1,
+			OpenCoolDown:       60,
+		},
+		Proxies: []ProxyEntry{
+			{Alias: "only", URL: "socks5://" + addr},
+			{Alias: "junk", URL: ""},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager failed: %v", err)
+	}
+	defer mgr.Stop()
 
+	if mgr.healthChecker.IsRunning() {
+		t.Fatal("expected health checker to be auto-disabled for a single valid proxy")
+	}
+	only := mgr.FindProxy("only")
+	if only == nil {
+		t.Fatal("expected the valid proxy to exist")
+	}
+	if !only.V4TCPAvailable() {
+		t.Fatal("single valid proxy must stay available when health checks are auto-disabled")
+	}
+}
+
+// TestManager_ReloadMarksExistingUnverifiedNodes pins the zero-trust rule across a runtime
+// health-check toggle: nodes created while health checks were off must be demoted to
+// unverified once checks start, even though their Proxy objects are reused by URL.
+func TestManager_ReloadMarksExistingUnverifiedNodes(t *testing.T) {
+	cfg := UpstreamConfig{
+		Strategy: "failover",
+		HealthCheck: config.HealthCheckConf{
+			Enabled:           false,
+			AutoDisableSingle: false,
+		},
+		Proxies: []ProxyEntry{
+			{Alias: "a", URL: "socks5://127.0.0.1:1"},
+			{Alias: "b", URL: "socks5://127.0.0.1:2"},
+		},
+	}
+	m, err := NewManager(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Stop()
+
+	a := m.aliasMap["a"]
+	if a == nil {
+		t.Fatal("proxy a not found")
+	}
+	if a.health.IsVerified() {
+		t.Fatal("node created with health checks off must not be verified")
+	}
+	if !a.health.IsAvailable() {
+		t.Fatal("with health checks off, a fresh node stays available (no probe to verify it)")
+	}
+
+	cfg.HealthCheck = config.HealthCheckConf{
+		Enabled:            true,
+		AutoDisableSingle:  false,
+		Interval:           60,
+		Timeout:            1,
+		FailuresThreshold:  2,
+		SuccessesThreshold: 1,
+		OpenCoolDown:       30,
+	}
+	m.Reload(cfg)
+
+	// The reused Proxy object must be demoted to unverified, not left routable.
+	if a.health.IsVerified() {
+		t.Fatal("reload must not verify a node that was never tested")
+	}
+	if a.health.IsAvailable() {
+		t.Fatal("reload with health checks on must demote an untested node to unavailable")
+	}
+	if a.udpHealth.IsAvailable() {
+		t.Fatal("reload with health checks on must demote an untested UDP circuit")
+	}
+}
