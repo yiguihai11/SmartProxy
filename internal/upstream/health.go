@@ -145,17 +145,24 @@ func (ph *ProxyHealth) MarkVerifiedSuccess(latency time.Duration) {
 // with openSince set to zero time so it is immediately eligible for probing without
 // waiting for an open cool-down period. Existing manual pins and circuits that were
 // already verified working are left alone — a proven node must not be demoted to
-// "untested" on every config reload.
+// "untested" on every config reload. An unverified circuit that has already recorded
+// probe failures keeps its failure count and cool-down openSince so reloads do not
+// bypass back-off or hide dead nodes from the dashboard.
 func (ph *ProxyHealth) SetInitialUnverified() {
 	ph.mu.Lock()
 	defer ph.mu.Unlock()
 	if ph.manual != nil || ph.verified {
 		return
 	}
+	if ph.state == StateOpen && (!ph.openSince.IsZero() || ph.consecutiveFailures > 0 || !ph.lastAttempt.IsZero()) {
+		return
+	}
 	ph.state = StateOpen
-	ph.consecutiveFailures = 0
 	ph.consecutiveSuccesses = 0
 	ph.openSince = time.Time{}
+	if ph.lastAttempt.IsZero() {
+		ph.consecutiveFailures = 0
+	}
 }
 
 // IsManuallyDisabled reports whether the circuit is pinned down by SetManualState(false).

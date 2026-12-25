@@ -1245,3 +1245,45 @@ func TestProxyHealth_MarkVerifiedSuccess(t *testing.T) {
 		t.Fatal("the test still proves the circuit works; verified should be set")
 	}
 }
+
+func TestProxyHealth_SetInitialUnverified_PreservesPriorFailures(t *testing.T) {
+	now := time.Now()
+	failedOpen := &ProxyHealth{
+		state:               StateOpen,
+		consecutiveFailures: 5,
+		openSince:           now,
+		lastAttempt:         now,
+	}
+
+	failedOpen.SetInitialUnverified()
+
+	if failedOpen.IsAvailable() {
+		t.Fatal("failed unverified circuit must stay unavailable")
+	}
+	if failedOpen.consecutiveFailures != 5 {
+		t.Fatalf("consecutiveFailures = %d, want 5 (must not be wiped by reload)", failedOpen.consecutiveFailures)
+	}
+	if !failedOpen.openSince.Equal(now) {
+		t.Fatalf("openSince = %v, want %v (must preserve cool-down backoff)", failedOpen.openSince, now)
+	}
+
+	// An unverified circuit that was StateClosed with a recorded failure should transition
+	// to StateOpen for immediate probing while still retaining consecutiveFailures.
+	closedWithFail := &ProxyHealth{
+		state:               StateClosed,
+		consecutiveFailures: 1,
+		lastAttempt:         now,
+	}
+
+	closedWithFail.SetInitialUnverified()
+
+	if closedWithFail.IsAvailable() {
+		t.Fatal("unverified circuit with prior failure must be marked unavailable")
+	}
+	if closedWithFail.consecutiveFailures != 1 {
+		t.Fatalf("consecutiveFailures = %d, want 1", closedWithFail.consecutiveFailures)
+	}
+	if !closedWithFail.openSince.IsZero() {
+		t.Fatalf("openSince = %v, want zero time so probing runs immediately", closedWithFail.openSince)
+	}
+}
