@@ -146,15 +146,14 @@ object ConfigProvider {
     /** 上游节点选路策略 (latency / failover / round_robin / random)。只读，不触发写盘。 */
     fun upstreamStrategy(context: Context): String {
         val up = readRaw(context)?.optJSONObject("upstream") ?: return "latency"
-        return up.optString("strategy").ifBlank { up.optString("default", "latency") }.ifBlank { "latency" }
+        return up.optString("strategy").ifBlank { "latency" }
     }
 
-    /** 保存上游选路策略至 config.json，仅写入 strategy 字段并清理遗留 default 字段。 */
+    /** 保存上游选路策略至 config.json，仅写入 strategy 字段。 */
     fun setUpstreamStrategy(context: Context, strategy: String) {
         val json = readConfig(context)
         val upstream = json.optJSONObject("upstream") ?: JSONObject().also { json.put("upstream", it) }
         upstream.put("strategy", strategy)
-        upstream.remove("default")
         writeConfig(context, json)
     }
 

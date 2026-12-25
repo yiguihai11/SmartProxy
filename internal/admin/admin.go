@@ -1462,11 +1462,12 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "config write not available", http.StatusServiceUnavailable)
 			return
 		}
-		var cfg config.Config
-		if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+		cfg := config.DefaultConfig()
+		if err := json.NewDecoder(r.Body).Decode(cfg); err != nil {
 			http.Error(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
 			return
 		}
+		cfg.ApplyDefaults()
 		if err := cfg.Validate(); err != nil {
 			http.Error(w, "validation failed: "+err.Error(), http.StatusBadRequest)
 			return
@@ -1796,10 +1797,6 @@ func (s *Server) saveConfig(mutate func(c *config.Config)) (*config.Config, erro
 	}
 	next := src.Clone()
 	mutate(next)
-	if next.Upstream.Strategy == "" && next.Upstream.Default != "" {
-		next.Upstream.Strategy = next.Upstream.Default
-	}
-	next.Upstream.Default = ""
 	if err := next.Validate(); err != nil {
 		return nil, err, nil
 	}

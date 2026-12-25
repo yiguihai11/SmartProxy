@@ -25,9 +25,6 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.Upstream.Strategy != "failover" {
 		t.Errorf("expected Upstream.Strategy=failover, got %s", cfg.Upstream.Strategy)
 	}
-	if cfg.Upstream.Default != "" {
-		t.Errorf("expected Upstream.Default to be empty, got %s", cfg.Upstream.Default)
-	}
 	if cfg.SmartProxy.Timeout != 2 {
 		t.Errorf("expected SmartProxy.Timeout=2, got %d", cfg.SmartProxy.Timeout)
 	}
@@ -173,7 +170,7 @@ func TestLoad_MinimalConfig(t *testing.T) {
     "port": 9999
   },
   "upstream": {
-    "default": "round_robin"
+    "strategy": "round_robin"
   }
 }`
 	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
@@ -188,9 +185,6 @@ func TestLoad_MinimalConfig(t *testing.T) {
 	}
 	if cfg.Upstream.Strategy != "round_robin" {
 		t.Errorf("expected round_robin, got %s", cfg.Upstream.Strategy)
-	}
-	if cfg.Upstream.Default != "" {
-		t.Errorf("expected Upstream.Default to be empty, got %s", cfg.Upstream.Default)
 	}
 
 	if cfg.Listen.Host != "::" {
@@ -216,7 +210,7 @@ func TestLoad_FullConfig(t *testing.T) {
     }
   },
   "upstream": {
-    "default": "random",
+    "strategy": "random",
     "proxies": [
       {
         "alias": "proxy1",
@@ -289,9 +283,6 @@ func TestLoad_FullConfig(t *testing.T) {
 	}
 	if cfg.Upstream.Strategy != "random" {
 		t.Errorf("Upstream.Strategy: got %s", cfg.Upstream.Strategy)
-	}
-	if cfg.Upstream.Default != "" {
-		t.Errorf("expected Upstream.Default to be empty, got %s", cfg.Upstream.Default)
 	}
 	if len(cfg.Upstream.Proxies) != 2 {
 		t.Errorf("expected 2 proxies, got %d", len(cfg.Upstream.Proxies))
@@ -382,7 +373,7 @@ func TestLoad_InvalidJSON(t *testing.T) {
 
 func TestApplyDefaults_EmptyFields(t *testing.T) {
 	cfg := &Config{}
-	cfg.applyDefaults()
+	cfg.ApplyDefaults()
 	if cfg.LogLevel != "INFO" {
 		t.Errorf("LogLevel: got %s", cfg.LogLevel)
 	}
@@ -396,9 +387,6 @@ func TestApplyDefaults_EmptyFields(t *testing.T) {
 	}
 	if cfg.Upstream.Strategy != "failover" {
 		t.Errorf("Upstream.Strategy: got %s", cfg.Upstream.Strategy)
-	}
-	if cfg.Upstream.Default != "" {
-		t.Errorf("expected Upstream.Default to be empty, got %s", cfg.Upstream.Default)
 	}
 	if cfg.Routing.ChnrouteFile != "chnroute.txt" {
 		t.Errorf("ChnrouteFile: got %s", cfg.Routing.ChnrouteFile)
@@ -704,7 +692,7 @@ func TestMarshal_NilSlicesRenderEmptyArray(t *testing.T) {
 
 func TestQuicApplyDefaults_WhenEnabled(t *testing.T) {
 	cfg := &Config{SmartProxy: SmartProxyConf{Enabled: true, Timeout: 3, BlacklistTTL: 300, Quic: SmartProxyQuicConf{Enabled: true}}}
-	cfg.applyDefaults()
+	cfg.ApplyDefaults()
 	q := cfg.SmartProxy.Quic
 	if len(q.Ports) != 3 || q.Ports[0] != 443 || q.Ports[1] != 8443 || q.Ports[2] != 853 {
 		t.Errorf("Quic.Ports: got %v, want [443 8443 853]", q.Ports)
@@ -726,7 +714,7 @@ func TestQuicApplyDefaults_WhenEnabled(t *testing.T) {
 func TestQuicApplyDefaults_NotWhenDisabled(t *testing.T) {
 	// Enabled=false 时 applyDefaults 必须原样放过 QUIC 字段 —— 保持与历史行为逐字节一致
 	cfg := &Config{SmartProxy: SmartProxyConf{Enabled: true, Timeout: 3, BlacklistTTL: 300}}
-	cfg.applyDefaults()
+	cfg.ApplyDefaults()
 	q := cfg.SmartProxy.Quic
 	if q.Enabled {
 		t.Error("Quic.Enabled must stay false by default")
@@ -896,7 +884,7 @@ func ptrBool(b bool) *bool {
 	return &b
 }
 
-func TestProxyEntry_UnmarshalJSON_LegacyNormalization(t *testing.T) {
+func TestProxyEntry_UnmarshalJSON(t *testing.T) {
 	tests := []struct {
 		name         string
 		input        string
@@ -904,26 +892,14 @@ func TestProxyEntry_UnmarshalJSON_LegacyNormalization(t *testing.T) {
 		wantEnabled  *bool
 	}{
 		{
-			name:         "canonical enabled true",
+			name:         "enabled true",
 			input:        `{"alias":"p1","url":"socks5://1.1.1.1:1080","enabled":true}`,
 			wantDisabled: false,
 			wantEnabled:  ptrBool(true),
 		},
 		{
-			name:         "canonical enabled false",
+			name:         "enabled false",
 			input:        `{"alias":"p1","url":"socks5://1.1.1.1:1080","enabled":false}`,
-			wantDisabled: true,
-			wantEnabled:  ptrBool(false),
-		},
-		{
-			name:         "legacy enable false",
-			input:        `{"alias":"p1","url":"socks5://1.1.1.1:1080","enable":false}`,
-			wantDisabled: true,
-			wantEnabled:  ptrBool(false),
-		},
-		{
-			name:         "legacy disabled true",
-			input:        `{"alias":"p1","url":"socks5://1.1.1.1:1080","disabled":true}`,
 			wantDisabled: true,
 			wantEnabled:  ptrBool(false),
 		},
@@ -952,19 +928,6 @@ func TestProxyEntry_UnmarshalJSON_LegacyNormalization(t *testing.T) {
 				if p.Enabled == nil || *p.Enabled != *tc.wantEnabled {
 					t.Errorf("Enabled = %v, want %v", p.Enabled, *tc.wantEnabled)
 				}
-			}
-
-			// Ensure marshaling never outputs legacy fields
-			marshaled, err := json.Marshal(p)
-			if err != nil {
-				t.Fatalf("marshal error: %v", err)
-			}
-			outStr := string(marshaled)
-			if strings.Contains(outStr, `"enable":`) {
-				t.Errorf("marshaled output contains legacy 'enable': %s", outStr)
-			}
-			if strings.Contains(outStr, `"disabled":`) {
-				t.Errorf("marshaled output contains legacy 'disabled': %s", outStr)
 			}
 		})
 	}
@@ -1039,7 +1002,7 @@ func TestSmartProxy_TimeoutMs(t *testing.T) {
 		dir := t.TempDir()
 		path := filepath.Join(dir, "config.json")
 		content := `{
-			"upstream": { "default": "direct" },
+			"upstream": { "strategy": "direct" },
 			"smart_proxy": {
 				"enabled": true,
 				"timeout_ms": 1100,
@@ -1101,7 +1064,7 @@ func TestSmartProxy_DisableIPBlacklist(t *testing.T) {
 		dir := t.TempDir()
 		path := filepath.Join(dir, "config.json")
 		content := `{
-			"upstream": { "default": "direct" },
+			"upstream": { "strategy": "direct" },
 			"smart_proxy": {
 				"enabled": true,
 				"timeout": 2,
@@ -1507,5 +1470,29 @@ func TestAuthUserConf_AllowProxy(t *testing.T) {
 	cloned.Listen.Auth.Users[0].AllowProxy = &newVal
 	if *cfg.Listen.Auth.Users[0].AllowProxy != false {
 		t.Errorf("original AllowProxy was mutated by cloned pointer modification")
+	}
+}
+
+func TestAndroidAssetConfig_StrictDecodeAndValidate(t *testing.T) {
+	path := filepath.Join("..", "..", "android", "app", "src", "main", "assets", "config.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("failed to read Android asset config.json: %v", err)
+	}
+	var strict Config
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&strict); err != nil {
+		t.Fatalf("Android asset config.json contains unknown/deprecated fields: %v", err)
+	}
+	if err := strict.Validate(); err != nil {
+		t.Fatalf("Android asset config.json failed direct Validate(): %v", err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("config.Load on Android asset failed: %v", err)
+	}
+	if err := loaded.Validate(); err != nil {
+		t.Fatalf("loaded Android asset config.json failed Validate(): %v", err)
 	}
 }

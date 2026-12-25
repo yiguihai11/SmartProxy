@@ -962,15 +962,6 @@ func (m *Manager) loadFromDiskCache() bool {
 			}
 		}
 		m.rebuildAndPublishLocked()
-	} else if len(m.itemsOrder) == 1 {
-		// 兼容旧格式无 item 头的单订阅缓存
-		if it, ok := m.items[m.itemsOrder[0]]; ok {
-			it.suffixes = allSuffixes
-			it.allow = allAllow
-			it.Kept = len(allSuffixes) + len(allAllow)
-			it.LastUpdate = fileMtime
-		}
-		m.rebuildAndPublishLocked()
 	} else {
 		// 无 item 头且无配置清单(如手工指定纯规则缓存文件)
 		allAllow = append(allAllow, m.whitelist...)

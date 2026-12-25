@@ -14,11 +14,11 @@ func Load(path string) (*Config, error) {
 	if err := json.Unmarshal(data, cfg); err != nil {
 		return nil, err
 	}
-	cfg.applyDefaults()
+	cfg.ApplyDefaults()
 	return cfg, nil
 }
 
-func (c *Config) applyDefaults() {
+func (c *Config) ApplyDefaults() {
 	if c.LogLevel == "" {
 		c.LogLevel = "INFO"
 	}
@@ -29,13 +29,48 @@ func (c *Config) applyDefaults() {
 	// sets 1080, so an absent "port" keeps 1080 after Unmarshal; an explicit
 	// "port": 0 must survive as "socks5 disabled" (Android fd-mode default).
 	// Filling 0→1080 here would defeat that.
-	if c.Upstream.Default != "" && c.Upstream.Strategy == "" {
-		c.Upstream.Strategy = c.Upstream.Default
-	}
 	if c.Upstream.Strategy == "" {
 		c.Upstream.Strategy = "failover"
 	}
-	c.Upstream.Default = ""
+	if c.Upstream.Proxies == nil {
+		c.Upstream.Proxies = []ProxyEntry{}
+	}
+	if c.Upstream.Subscriptions == nil {
+		c.Upstream.Subscriptions = []SubscriptionConf{}
+	}
+	for i := range c.Upstream.Subscriptions {
+		if c.Upstream.Subscriptions[i].Type == "" {
+			c.Upstream.Subscriptions[i].Type = "auto"
+		}
+	}
+	if c.Listen.Auth == nil {
+		c.Listen.Auth = &AuthConf{Enabled: false, Users: []AuthUserConf{}}
+	} else if c.Listen.Auth.Users == nil {
+		c.Listen.Auth.Users = []AuthUserConf{}
+	}
+	if c.Listen.Portal == nil {
+		c.Listen.Portal = &PortalConf{
+			Enabled:            false,
+			Title:              "SmartProxy Hotspot",
+			LeaseHours:         24,
+			AutoReauthByCookie: true,
+			ExemptMACs:         []string{},
+			ExemptIPs:          []string{},
+		}
+	} else {
+		if c.Listen.Portal.Title == "" {
+			c.Listen.Portal.Title = "SmartProxy Hotspot"
+		}
+		if c.Listen.Portal.LeaseHours <= 0 {
+			c.Listen.Portal.LeaseHours = 24
+		}
+		if c.Listen.Portal.ExemptMACs == nil {
+			c.Listen.Portal.ExemptMACs = []string{}
+		}
+		if c.Listen.Portal.ExemptIPs == nil {
+			c.Listen.Portal.ExemptIPs = []string{}
+		}
+	}
 	if c.TUN.Stack == "" {
 		c.TUN.Stack = "gvisor"
 	}
@@ -54,8 +89,18 @@ func (c *Config) applyDefaults() {
 	if c.DNS.QueryTimeout == 0 {
 		c.DNS.QueryTimeout = 3
 	}
+	if c.DNS.Adblock.AutoUpdate == nil {
+		autoUpdate := true
+		c.DNS.Adblock.AutoUpdate = &autoUpdate
+	}
 	if c.DNS.Adblock.CacheFile == "" {
 		c.DNS.Adblock.CacheFile = "adblock_cache.txt"
+	}
+	if c.DNS.Adblock.Lists == nil {
+		c.DNS.Adblock.Lists = []AdblockListConf{}
+	}
+	if c.DNS.Adblock.Whitelist == nil {
+		c.DNS.Adblock.Whitelist = []string{}
 	}
 	for i := range c.DNS.Adblock.Lists {
 		if c.DNS.Adblock.Lists[i].UpdateInterval == "" {

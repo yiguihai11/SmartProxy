@@ -115,7 +115,7 @@ type ListenConfig struct {
 	Host                    string         `json:"host"`
 	Port                    int            `json:"port"`
 	Auth                    *AuthConf      `json:"auth"`
-	Portal                  *PortalConf    `json:"portal,omitempty"`
+	Portal                  *PortalConf    `json:"portal"`
 	RelaxedUDPOriginCheck   bool           `json:"relaxed_udp_origin_check"`
 	UDPAssociateIdleTimeout int            `json:"udp_associate_idle_timeout"`
 	AdminSocket             string         `json:"admin_socket"`
@@ -204,7 +204,7 @@ func (p *PortalConf) PortalTitle() string {
 
 type AuthConf struct {
 	Enabled bool           `json:"enabled"` // SOCKS5 authentication switch (default false)
-	Users   []AuthUserConf `json:"users,omitempty"`
+	Users   []AuthUserConf `json:"users"`
 }
 
 // IsSocks5AuthEnabled reports whether SOCKS5 listener should require authentication.
@@ -416,35 +416,16 @@ func (a *AuthConf) UserExists(user string) bool {
 }
 
 type UpstreamConf struct {
-	Default       string             `json:"default,omitempty"`
 	Strategy      string             `json:"strategy,omitempty"`
 	HealthCheck   HealthCheckConf    `json:"health_check"`
 	Proxies       []ProxyEntry       `json:"proxies"`
 	Subscriptions []SubscriptionConf `json:"subscriptions,omitempty"`
 }
 
-// UnmarshalJSON unmarshals an UpstreamConf, transparently normalizing legacy "default" into Strategy.
-func (u *UpstreamConf) UnmarshalJSON(b []byte) error {
-	type Alias UpstreamConf
-	var aux struct {
-		Alias
-		LegacyDefault string `json:"default"`
-	}
-	if err := json.Unmarshal(b, &aux); err != nil {
-		return err
-	}
-	*u = UpstreamConf(aux.Alias)
-	if u.Strategy == "" && aux.LegacyDefault != "" {
-		u.Strategy = aux.LegacyDefault
-	}
-	u.Default = ""
-	return nil
-}
-
 type SubscriptionConf struct {
 	Name           string `json:"name"`
 	URL            string `json:"url"`
-	Type           string `json:"type,omitempty"`            // "auto", "sip008", "base64", "clash", "sing-box"
+	Type           string `json:"type"`                      // "auto", "sip008", "base64", "clash", "sing-box"
 	UpdateInterval string `json:"update_interval,omitempty"` // e.g. "12h", "24h"
 	Enabled        bool   `json:"enabled"`
 	// UseProxy 为指针以区分「旧配置缺字段(nil)」与「显式关闭」:nil 视为默认走代理。
@@ -461,8 +442,8 @@ type HealthCheckConf struct {
 	URL                string `json:"url"`
 	Interval           int    `json:"interval"`
 	Timeout            int    `json:"timeout"`
-	TCPTimeoutMs       int    `json:"tcp_timeout_ms,omitempty"`
-	UDPTimeoutMs       int    `json:"udp_timeout_ms,omitempty"`
+	TCPTimeoutMs       int    `json:"tcp_timeout_ms"`
+	UDPTimeoutMs       int    `json:"udp_timeout_ms"`
 	FailuresThreshold  int    `json:"failures"`
 	SuccessesThreshold int    `json:"successes"`
 	OpenCoolDown       int    `json:"open_cool_down"`
@@ -487,29 +468,6 @@ type ProxyEntry struct {
 	IPv6 *bool `json:"ipv6,omitempty"`
 	// Enabled controls whether this node is active. If false, node starts disabled.
 	Enabled *bool `json:"enabled,omitempty"`
-}
-
-// UnmarshalJSON unmarshals a ProxyEntry, transparently normalizing legacy "enable" or "disabled" fields into Enabled.
-func (p *ProxyEntry) UnmarshalJSON(b []byte) error {
-	type Alias ProxyEntry
-	var aux struct {
-		Alias
-		LegacyEnable   *bool `json:"enable"`
-		LegacyDisabled bool  `json:"disabled"`
-	}
-	if err := json.Unmarshal(b, &aux); err != nil {
-		return err
-	}
-	*p = ProxyEntry(aux.Alias)
-	if p.Enabled == nil {
-		if aux.LegacyEnable != nil {
-			p.Enabled = aux.LegacyEnable
-		} else if aux.LegacyDisabled {
-			f := false
-			p.Enabled = &f
-		}
-	}
-	return nil
 }
 
 // IsDisabled reports whether this proxy entry has been explicitly turned off in config.
@@ -541,10 +499,10 @@ type DNSConf struct {
 // AdblockConf controls optional DNS-level advertising/tracker domain filtering.
 type AdblockConf struct {
 	Enabled    bool              `json:"enabled"`
-	AutoUpdate *bool             `json:"auto_update,omitempty"` // nil = true
+	AutoUpdate *bool             `json:"auto_update"`           // nil = true
 	CacheFile  string            `json:"cache_file"`            // 默认 "adblock_cache.txt";Android 侧 App 写绝对路径
-	Lists      []AdblockListConf `json:"lists,omitempty"`
-	Whitelist  []string          `json:"whitelist,omitempty"`
+	Lists      []AdblockListConf `json:"lists"`
+	Whitelist  []string          `json:"whitelist"`
 }
 
 func (c AdblockConf) AutoUpdateEnabled() bool {
@@ -611,11 +569,11 @@ type DNSForeign struct {
 type SmartProxyConf struct {
 	Enabled            bool               `json:"enabled"`
 	Timeout            int                `json:"timeout"`
-	TimeoutMs          int                `json:"timeout_ms,omitempty"`
+	TimeoutMs          int                `json:"timeout_ms"`
 	Ports              []int              `json:"ports"`
 	BlacklistTTL       int                `json:"blacklist_ttl"`
-	DisableIPBlacklist bool               `json:"disable_ip_blacklist,omitempty"`
-	WatchdogTimeoutMs  int                `json:"watchdog_timeout_ms,omitempty"`
+	DisableIPBlacklist bool               `json:"disable_ip_blacklist"`
+	WatchdogTimeoutMs  int                `json:"watchdog_timeout_ms"`
 	Quic               SmartProxyQuicConf `json:"quic"`
 }
 
@@ -1201,11 +1159,21 @@ func (d DNSConf) StaticRecordsMap() map[string][]net.IP {
 }
 
 func DefaultConfig() *Config {
+	adblockAutoUpdate := true
 	return &Config{
 		LogLevel: "INFO",
 		Listen: ListenConfig{
 			Host:                    "::",
 			Port:                    1080,
+			Auth:                    &AuthConf{Enabled: false, Users: []AuthUserConf{}},
+			Portal: &PortalConf{
+				Enabled:            false,
+				Title:              "SmartProxy Hotspot",
+				LeaseHours:         24,
+				AutoReauthByCookie: true,
+				ExemptMACs:         []string{},
+				ExemptIPs:          []string{},
+			},
 			RelaxedUDPOriginCheck:   true,
 			UDPAssociateIdleTimeout: 60,
 			AdminRefreshInterval:    3,
@@ -1221,6 +1189,7 @@ func DefaultConfig() *Config {
 			Stack:             "gvisor",
 			OutputMark:        0,
 			RouteExcludePorts: []int{22},
+			BlockedUIDs:       []int32{},
 		},
 		Upstream: UpstreamConf{
 			Strategy: "failover",
@@ -1238,6 +1207,8 @@ func DefaultConfig() *Config {
 				UDPProbeDNS:        "1.1.1.1:53",
 				UDPProbeDomain:     "dns.google",
 			},
+			Proxies:       []ProxyEntry{},
+			Subscriptions: []SubscriptionConf{},
 		},
 		Routing: RoutingConf{
 			ChnrouteFile: "chnroute.txt",
@@ -1254,13 +1225,22 @@ func DefaultConfig() *Config {
 				IPv4: "1.1.1.1:53",
 				IPv6: "[2606:4700:4700::1111]:53",
 			},
+			Adblock: AdblockConf{
+				Enabled:    false,
+				AutoUpdate: &adblockAutoUpdate,
+				CacheFile:  "adblock_cache.txt",
+				Lists:      []AdblockListConf{},
+				Whitelist:  []string{},
+			},
 		},
 		SmartProxy: SmartProxyConf{
 			Enabled:            true,
 			Timeout:            2,
+			TimeoutMs:          0,
 			Ports:              []int{80, 443},
 			BlacklistTTL:       300,
 			DisableIPBlacklist: false,
+			WatchdogTimeoutMs:  2000,
 		},
 		Lantern: LanternConf{
 			Enabled:         false,

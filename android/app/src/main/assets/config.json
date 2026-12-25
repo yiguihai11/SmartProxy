@@ -4,34 +4,66 @@
     "host": "::",
     "port": 1080,
     "auth": {
-      "username": "",
-      "password": ""
+      "enabled": false,
+      "users": []
     },
+    "portal": {
+      "enabled": false,
+      "title": "SmartProxy Hotspot",
+      "lease_hours": 24,
+      "auto_reauth_by_cookie": true,
+      "exempt_macs": [],
+      "exempt_ips": []
+    },
+    "relaxed_udp_origin_check": true,
+    "udp_associate_idle_timeout": 60,
+    "admin_socket": "",
+    "admin_host": "127.0.0.1,::1",
     "admin_port": 9090,
     "admin_auth": {
       "enabled": true,
       "username": "admin",
       "password": "smartproxy"
     },
+    "admin_refresh_interval": 3,
     "admin_https": true,
+    "admin_cert_file": "",
+    "admin_key_file": "",
     "admin_cert_sans": [
       "smartproxy.lan"
     ]
   },
   "tun": {
     "enabled": false,
+    "name": "tun0",
     "mtu": 1400,
     "address": [
       "172.19.0.1/30"
     ],
     "auto_route": false,
-    "stack": "gvisor"
+    "auto_redirect": false,
+    "stack": "gvisor",
+    "output_mark": 0,
+    "route_exclude_ports": [
+      22
+    ],
+    "blocked_uids": []
   },
   "upstream": {
     "strategy": "latency",
     "health_check": {
       "enabled": true,
-      "url": "http://cp.cloudflare.com/generate_204"
+      "url": "http://cp.cloudflare.com/generate_204",
+      "interval": 60,
+      "timeout": 2,
+      "tcp_timeout_ms": 1500,
+      "udp_timeout_ms": 1000,
+      "failures": 2,
+      "successes": 1,
+      "open_cool_down": 30,
+      "auto_disable_if_single_proxy": true,
+      "udp_probe_dns": "1.1.1.1:53",
+      "udp_probe_domain": "dns.google"
     },
     "proxies": [],
     "subscriptions": []
@@ -52,7 +84,7 @@
       "ipv4": "8.8.8.8:53",
       "ipv6": "[2001:4860:4860::8888]:53"
     },
-    "query_timeout": 5,
+    "query_timeout": 3,
     "speed_check_mode": "",
     "static_records": [
       {
@@ -62,17 +94,26 @@
           "::1"
         ]
       }
-    ]
+    ],
+    "adblock": {
+      "enabled": false,
+      "auto_update": true,
+      "cache_file": "adblock_cache.txt",
+      "lists": [],
+      "whitelist": []
+    }
   },
   "smart_proxy": {
     "enabled": true,
     "timeout": 2,
+    "timeout_ms": 0,
     "ports": [
       80,
       443
     ],
     "blacklist_ttl": 3600,
     "disable_ip_blacklist": true,
+    "watchdog_timeout_ms": 2000,
     "quic": {
       "enabled": false,
       "ports": [
@@ -85,5 +126,11 @@
       "dummy": false,
       "timeout_ms": 1000
     }
+  },
+  "lantern": {
+    "enabled": false,
+    "data_dir": "",
+    "max_accounts": 5,
+    "filter_dead_nodes": true
   }
 }

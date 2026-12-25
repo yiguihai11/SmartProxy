@@ -2112,8 +2112,8 @@ func TestManager_DisabledProxyOnStartupAndReload(t *testing.T) {
 	for _, p := range proxies {
 		switch p.Alias {
 		case "p-disabled":
-			if p.Enable {
-				t.Errorf("expected p-disabled to have Enable == false")
+			if p.Enabled {
+				t.Errorf("expected p-disabled to have Enabled == false")
 			}
 			if p.Health.Available {
 				t.Errorf("expected p-disabled TCP circuit to be unavailable")
@@ -2122,12 +2122,12 @@ func TestManager_DisabledProxyOnStartupAndReload(t *testing.T) {
 				t.Errorf("expected p-disabled UDP circuit to be unavailable")
 			}
 		case "p-flag-disabled":
-			if p.Enable {
-				t.Errorf("expected p-flag-disabled to have Enable == false")
+			if p.Enabled {
+				t.Errorf("expected p-flag-disabled to have Enabled == false")
 			}
 		case "p-enabled":
-			if !p.Enable {
-				t.Errorf("expected p-enabled to have Enable == true")
+			if !p.Enabled {
+				t.Errorf("expected p-enabled to have Enabled == true")
 			}
 		}
 	}
@@ -2145,12 +2145,12 @@ func TestManager_DisabledProxyOnStartupAndReload(t *testing.T) {
 	for _, p := range proxies {
 		switch p.Alias {
 		case "p-disabled":
-			if !p.Enable {
-				t.Errorf("expected p-disabled to have Enable == true after reload")
+			if !p.Enabled {
+				t.Errorf("expected p-disabled to have Enabled == true after reload")
 			}
 		case "p-enabled":
-			if p.Enable {
-				t.Errorf("expected p-enabled to have Enable == false after reload")
+			if p.Enabled {
+				t.Errorf("expected p-enabled to have Enabled == false after reload")
 			}
 		}
 	}

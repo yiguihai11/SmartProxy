@@ -400,7 +400,7 @@ func startEngine(t testing.TB, spec engineSpec) *Engine {
 		LogLevel: "warn",
 		Listen:   config.ListenConfig{Host: host, Port: port},
 		TUN:      config.TUNConfig{Enabled: false},
-		Upstream: config.UpstreamConf{Default: spec.strategy, Proxies: spec.upstream},
+		Upstream: config.UpstreamConf{Strategy: spec.strategy, Proxies: spec.upstream},
 		Routing:  config.RoutingConf{ChnrouteFile: chn, ACLFile: acl},
 		DNS: config.DNSConf{
 			Enabled:      false,

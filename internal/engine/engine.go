@@ -84,9 +84,6 @@ func New(cfg *config.Config, cfgDir string) (*Engine, error) {
 
 	strategy := cfg.Upstream.Strategy
 	if strategy == "" {
-		strategy = cfg.Upstream.Default
-	}
-	if strategy == "" {
 		strategy = "failover"
 	}
 	allowV4 := cfg.HasIPv4Forwarding()
@@ -1258,9 +1255,6 @@ func (e *Engine) ReloadConfig(newCfg *config.Config, cfgDir string) error {
 
 	strategy := newCfg.Upstream.Strategy
 	if strategy == "" {
-		strategy = newCfg.Upstream.Default
-	}
-	if strategy == "" {
 		strategy = "failover"
 	}
 	allowV4 := newCfg.HasIPv4Forwarding()
@@ -1464,7 +1458,6 @@ func (e *Engine) SetUpstreamStrategy(strategy string) {
 		if cur := e.Config.Load(); cur != nil {
 			cp := cur.Clone()
 			cp.Upstream.Strategy = strategy
-			cp.Upstream.Default = ""
 			e.Config.Store(cp)
 		}
 	}
@@ -1477,7 +1470,6 @@ func (e *Engine) CycleUpstreamStrategy() string {
 		if cur := e.Config.Load(); cur != nil {
 			cp := cur.Clone()
 			cp.Upstream.Strategy = newStrat
-			cp.Upstream.Default = ""
 			e.Config.Store(cp)
 		}
 		return newStrat

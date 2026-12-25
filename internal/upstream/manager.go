@@ -1962,7 +1962,6 @@ type ProxyInfo struct {
 	ExitIPv4       string              `json:"exit_ipv4,omitempty"`
 	ExitIPv6       string              `json:"exit_ipv6,omitempty"`
 	Provider       string              `json:"provider,omitempty"`
-	Enable         bool                `json:"enable"`
 	Enabled        bool                `json:"enabled"`
 }
 
@@ -2040,7 +2039,6 @@ func (m *Manager) Proxies() []ProxyInfo {
 			Port:           proxy.Port,
 			Scheme:         string(proxy.Scheme),
 			UDPInTCP:       proxy.UDPInTCP,
-			Enable:         !isManualDown,
 			Enabled:        !isManualDown,
 			Mode:           proxy.EffectiveMode(),
 			UDPCapability:  udpCap,
