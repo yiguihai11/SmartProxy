@@ -23,6 +23,9 @@ func TestHeaders(t *testing.T) {
 	if len(h.Get("X-Lantern-Rand")) == 0 {
 		t.Errorf("expected non-empty rand")
 	}
+	if ua := h.Get("User-Agent"); ua != "" {
+		t.Errorf("must not set Lantern-prefixed User-Agent (server returns decoy config), got %q", ua)
+	}
 }
 
 func TestDatacapParsing_JSON(t *testing.T) {

@@ -45,7 +45,6 @@ func buildHeaders(deviceID string, userID int64, proToken string) http.Header {
 	h.Set("X-Lantern-Device-Id", deviceID)
 	h.Set("X-Lantern-Rand", randStr)
 	h.Set("X-Lantern-Time-Zone", "Asia/Shanghai")
-	h.Set("User-Agent", fmt.Sprintf("Lantern/%s", LanternVersion))
 
 	if userID > 0 {
 		h.Set("X-Lantern-User-Id", fmt.Sprintf("%d", userID))
