@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -23,6 +24,7 @@ type Client struct {
 	currentNodes   []json.RawMessage
 	lastEtag       string
 
+	sseMu     sync.Mutex
 	sseCancel context.CancelFunc
 }
 
@@ -266,7 +268,12 @@ func (c *Client) ReportFailure(ctx context.Context) (newNodes []json.RawMessage,
 
 	// Probe current account quota
 	res, qErr := CheckAccountQuota(ctx, c.httpClient, acc, c.cfg.MinRemainBytes)
-	if qErr != nil || !res.QuotaOK {
+	if qErr != nil {
+		// Transient network / response-format failure: do not quarantine a healthy
+		// account until next midnight. Fall through to dead-node filtering below.
+		slog.Warn("lantern quota check failed; keeping current account", "device_id", acc.DeviceID, "error", qErr)
+	}
+	if qErr == nil && !res.QuotaOK {
 		// Account is indeed exhausted or invalid
 		_ = c.accMgr.MarkExhausted(acc.DeviceID, res.ResetUnix)
 
@@ -333,9 +340,14 @@ func (c *Client) ReportFailure(ctx context.Context) (newNodes []json.RawMessage,
 }
 
 func (c *Client) startSSE(acc Account) {
-	c.stopSSE()
+	c.sseMu.Lock()
+	if c.sseCancel != nil {
+		c.sseCancel()
+		c.sseCancel = nil
+	}
 	sseCtx, cancel := context.WithCancel(context.Background())
 	c.sseCancel = cancel
+	c.sseMu.Unlock()
 
 	go StartSSEListener(sseCtx, c.httpClient, acc, func() {
 		// Quota exhausted notification from SSE
@@ -344,10 +356,12 @@ func (c *Client) startSSE(acc Account) {
 }
 
 func (c *Client) stopSSE() {
+	c.sseMu.Lock()
 	if c.sseCancel != nil {
 		c.sseCancel()
 		c.sseCancel = nil
 	}
+	c.sseMu.Unlock()
 }
 
 // Close releases any background resources.

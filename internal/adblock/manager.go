@@ -345,14 +345,17 @@ func (m *Manager) Refresh(ctx context.Context, name string) (int, error) {
 	if err != nil {
 		it.LastError = err.Error()
 		slog.Warn("adblock subscription refresh failed", "name", name, "error", err)
+		total := m.countActiveRulesLocked()
 		m.mu.Unlock()
-		return m.countActiveRulesLocked(), err
+		return total, err
 	}
 
 	if len(suffixes) == 0 && len(allow) == 0 && stats.Lines > 0 {
-		it.LastError = "no valid rules parsed; preserved last good data"
+		errMsg := "no valid rules parsed; preserved last good data"
+		it.LastError = errMsg
+		total := m.countActiveRulesLocked()
 		m.mu.Unlock()
-		return m.countActiveRulesLocked(), errors.New(it.LastError)
+		return total, errors.New(errMsg)
 	}
 
 	it.LastError = ""

@@ -300,6 +300,13 @@ func (h *TUNHandler) KillBySrcIP(srcIP string) int {
 		}
 	}
 	prefix := srcIP + ":"
+	if addr, err := netip.ParseAddr(strings.Trim(srcIP, "[]")); err == nil {
+		if addr.Is6() {
+			prefix = "[" + addr.String() + "]:"
+		} else {
+			prefix = addr.String() + ":"
+		}
+	}
 	h.udpSessions.Range(func(key, value any) bool {
 		k, ok := key.(string)
 		if ok && strings.HasPrefix(k, prefix) {

@@ -69,9 +69,12 @@ func TestManagerFetchAndPreserveGoodData(t *testing.T) {
 
 	// 2. 模拟服务器故障 (HTTP 500): 必须保留上次好数据
 	body.Store(nil)
-	_, err = mgr.Refresh(ctx, "test-list")
+	kept, err = mgr.Refresh(ctx, "test-list")
 	if err == nil {
 		t.Fatal("expected refresh error on 500")
+	}
+	if kept < 2 {
+		t.Fatalf("expected failure to report preserved rule count >= 2, got %d", kept)
 	}
 	s = currentSet.Load()
 	if s == nil || !s.Blocked("ads.example.com") {
@@ -85,9 +88,12 @@ func TestManagerFetchAndPreserveGoodData(t *testing.T) {
 	// 3. 模拟空清单返回: 同样必须保留上次好数据
 	emptyContent := "# Just comments\n\n"
 	body.Store(&emptyContent)
-	_, err = mgr.Refresh(ctx, "test-list")
+	kept, err = mgr.Refresh(ctx, "test-list")
 	if err == nil {
 		t.Fatal("expected error on empty rules list")
+	}
+	if kept < 2 {
+		t.Fatalf("expected empty-list failure to report preserved rule count >= 2, got %d", kept)
 	}
 	s = currentSet.Load()
 	if s == nil || !s.Blocked("ads.example.com") {

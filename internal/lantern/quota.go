@@ -12,7 +12,7 @@ import (
 )
 
 type datacapJSONResponse struct {
-	Enabled bool `json:"enabled"`
+	Enabled *bool `json:"enabled"`
 	Usage   *struct {
 		BytesAllotted      string `json:"bytesAllotted"`
 		BytesUsed          string `json:"bytesUsed"`
@@ -39,7 +39,12 @@ func parseDatacap(raw []byte, minRemainBytes int64) (QuotaResult, error) {
 	// 1. Try JSON parsing
 	var jResp datacapJSONResponse
 	if err := json.Unmarshal(raw, &jResp); err == nil {
-		if !jResp.Enabled {
+		if jResp.Enabled == nil && jResp.Usage == nil {
+			// Valid JSON but not a datacap payload (e.g. {"error":"..."}).
+			// Do not treat it as unmetered, and do not fall back to regex digits.
+			return QuotaResult{QuotaOK: false}, fmt.Errorf("datacap response missing enabled/usage fields")
+		}
+		if jResp.Enabled != nil && !*jResp.Enabled {
 			// Unmetered / unlimited
 			return QuotaResult{
 				Allot:   100 * 1024 * 1024 * 1024, // 100GB dummy
@@ -70,6 +75,8 @@ func parseDatacap(raw []byte, minRemainBytes int64) (QuotaResult, error) {
 				QuotaOK:   ok,
 			}, nil
 		}
+
+		return QuotaResult{QuotaOK: false}, fmt.Errorf("datacap response enabled but missing usage")
 	}
 
 	// 2. Binary Protobuf fallback: extract numeric sequences
