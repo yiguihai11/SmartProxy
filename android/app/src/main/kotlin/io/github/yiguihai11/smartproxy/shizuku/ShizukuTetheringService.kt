@@ -1583,7 +1583,7 @@ class ShizukuTetheringService : IShizukuTetheringService.Stub {
             }.getOrNull()
             if (ctor != null) {
                 ctor.isAccessible = true
-                return@runCatching ctor.newInstance(prefix, null, iface) as? RouteInfo
+                return@runCatching ctor.newInstance(prefix, null, iface)
             }
             val ctor2 = runCatching {
                 RouteInfo::class.java.getDeclaredConstructor(
@@ -1593,7 +1593,7 @@ class ShizukuTetheringService : IShizukuTetheringService.Stub {
             }.getOrNull()
             if (ctor2 != null) {
                 ctor2.isAccessible = true
-                return@runCatching ctor2.newInstance(prefix, null) as? RouteInfo
+                return@runCatching ctor2.newInstance(prefix, null)
             }
             null
         }.getOrNull()
