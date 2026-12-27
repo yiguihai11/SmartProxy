@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -136,7 +137,14 @@ func main() {
 	watcher.AddFile("config", cfgPath)
 	watcher.AddFile("acl", cfg.Routing.ACLFile)
 	watcher.AddFile("chnroute", cfg.Routing.ChnrouteFile)
+	// Serialize config file load + engine publish: admin PUT /config triggers
+	// configReload synchronously while the fsnotify debounce goroutine can
+	// trigger another one concurrently. Locking here preserves read-apply
+	// ordering (Engine.ReloadConfig also locks its own publication sequence).
+	var configReloadMu sync.Mutex
 	configReload := func() {
+		configReloadMu.Lock()
+		defer configReloadMu.Unlock()
 		newCfg, err := config.Load(cfgPath)
 		if err != nil {
 			slog.Error("failed to reload config", "path", cfgPath, "error", err)

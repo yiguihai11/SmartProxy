@@ -209,7 +209,13 @@ func StartRouter(configPath string, tunFd int, tunEnabled bool) error {
 	watcher.AddFile("acl", aclPath)
 	watcher.AddFile("chnroute", cfg.Routing.ChnrouteFile)
 
+	// Serialize write-side reload triggers with the fsnotify debounce goroutine
+	// so config load + publish ordering is preserved (admin PUT /config calls
+	// this synchronously; the watcher fires from a timer goroutine).
+	var configReloadMu sync.Mutex
 	configReload := func() {
+		configReloadMu.Lock()
+		defer configReloadMu.Unlock()
 		newCfg, err := config.Load(configPath)
 		if err != nil {
 			slog.Error("failed to reload config", "path", configPath, "error", err)

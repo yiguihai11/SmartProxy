@@ -391,7 +391,7 @@ func (h *Handler) HandleDNS(ctx context.Context, queryWire []byte, targetIP stri
 				return nil, nil
 			}
 			presp = sanitizeResponse(presp, cfg.filterAAAA, !isPrivateIP(targetIP))
-			if h.isDNSClean(fll, presp) {
+			if isCacheableResponse(presp) && h.isDNSClean(fll, presp) {
 				if h.directCache != nil {
 					h.directCache.Set(qname, qtype, presp, 0)
 				}
@@ -414,8 +414,11 @@ func (h *Handler) HandleDNS(ctx context.Context, queryWire []byte, targetIP stri
 				fll.Warn("private DNS query failed, dropping", "target", fmt.Sprintf("%s:%d", targetIP, targetPort), "error", perr)
 				return nil, nil
 			}
-			if h.isDNSClean(fll, presp) {
+			cacheable := isCacheableResponse(presp)
+			if cacheable && h.isDNSClean(fll, presp) {
 				h.cache.Set(qname, qtype, presp, 0)
+			} else if !cacheable {
+				fll.Warn("DNS error response not cached", "qname", qname, "rcode", dnsRcode(presp))
 			} else {
 				fll.Warn("private DNS response polluted, returning as-is", "qname", qname)
 			}
@@ -446,7 +449,9 @@ func (h *Handler) HandleDNS(ctx context.Context, queryWire []byte, targetIP stri
 				return h.buildSERVFAIL(queryWire), nil
 			}
 			resp = sanitizeResponse(resp, cfg.filterAAAA, filterLAN)
-			h.cache.Set(qname, qtype, resp, 0)
+			if isCacheableResponse(resp) {
+				h.cache.Set(qname, qtype, resp, 0)
+			}
 			return resp, nil
 		}
 
@@ -522,7 +527,7 @@ func (h *Handler) HandleDNS(ctx context.Context, queryWire []byte, targetIP stri
 						if preferred, cached, clean := h.isDNSCleanAndPrefer(fctx, qRes.resp, qname); clean {
 							cancelForeign()
 							resp = sanitizeResponse(preferred, cfg.filterAAAA, filterLAN)
-							if cached {
+							if cached && isCacheableResponse(resp) {
 								h.cache.Set(qname, qtype, resp, 0)
 							}
 							return resp, nil
@@ -547,7 +552,9 @@ func (h *Handler) HandleDNS(ctx context.Context, queryWire []byte, targetIP stri
 						}
 						cancelDom()
 						resp = sanitizeResponse(qRes.resp, cfg.filterAAAA, filterLAN)
-						h.cache.Set(qname, qtype, resp, 0)
+						if isCacheableResponse(resp) {
+							h.cache.Set(qname, qtype, resp, 0)
+						}
 						return resp, nil
 					}
 				}
@@ -560,7 +567,9 @@ func (h *Handler) HandleDNS(ctx context.Context, queryWire []byte, targetIP stri
 				return h.buildSERVFAIL(queryWire), nil
 			}
 			resp = sanitizeResponse(resp, cfg.filterAAAA, filterLAN)
-			h.cache.Set(qname, qtype, resp, 0)
+			if isCacheableResponse(resp) {
+				h.cache.Set(qname, qtype, resp, 0)
+			}
 			return resp, nil
 		}
 	})
@@ -1054,6 +1063,30 @@ func buildNODATAResponse(msg *dns.Msg) []byte {
 		return nil
 	}
 	return wire
+}
+
+// isCacheableResponse reports whether an upstream DNS response is safe to
+// cache. Only successful (NOERROR) answers are cached: SERVFAIL, REFUSED,
+// FORMERR and NXDOMAIN must not be pinned for the configured cache TTL (which
+// can be 24h), otherwise one transient upstream failure poisons the cache.
+func isCacheableResponse(wire []byte) bool {
+	if len(wire) < 12 {
+		return false
+	}
+	msg := new(dns.Msg)
+	if err := msg.Unpack(wire); err != nil {
+		return false
+	}
+	return msg.Rcode == dns.RcodeSuccess
+}
+
+// dnsRcode returns the response code of a wire-format DNS message for logging,
+// or -1 when the header is too short to carry one.
+func dnsRcode(wire []byte) int {
+	if len(wire) < 4 {
+		return -1
+	}
+	return int(wire[3] & 0x0f)
 }
 
 // sanitizeResponse strips AAAA records (when filterAAAA is enabled) and unrequested Bogon/LAN

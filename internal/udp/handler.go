@@ -211,17 +211,30 @@ func (h *Handler) getSession(key udpSessionKey) (*udpSession, bool) {
 	return sess, ok
 }
 
-func (h *Handler) setSession(key udpSessionKey, sess *udpSession) {
+// setSession installs sess only if no session is already registered for key.
+// It returns the existing session when the slot is occupied, so callers can
+// reuse it instead of overwriting and orphaning the old one.
+func (h *Handler) setSession(key udpSessionKey, sess *udpSession) *udpSession {
 	shard := h.getShard(key)
 	shard.mu.Lock()
+	if cur, ok := shard.sessions[key]; ok {
+		shard.mu.Unlock()
+		return cur
+	}
 	shard.sessions[key] = sess
 	shard.mu.Unlock()
+	return nil
 }
 
-func (h *Handler) deleteSession(key udpSessionKey) {
+// deleteSession removes key only when it still points at sess. A stale
+// downstream relay defer from an evicted/replaced session must never delete a
+// newer session that reused the same key.
+func (h *Handler) deleteSession(key udpSessionKey, sess *udpSession) {
 	shard := h.getShard(key)
 	shard.mu.Lock()
-	delete(shard.sessions, key)
+	if cur, ok := shard.sessions[key]; ok && cur == sess {
+		delete(shard.sessions, key)
+	}
 	shard.mu.Unlock()
 }
 
@@ -388,6 +401,14 @@ func (h *Handler) handleGenericUDP(ctx context.Context, payload, fullData []byte
 
 	// Concurrent first packets for the same target create only one session: singleflight serializes the dial to avoid duplicate connections and leaks.
 	v, err, _ := h.createGroup.Do(key.String(), func() (interface{}, error) {
+		// A caller may have missed in getSession just before another flight
+		// published the session, then entered Do after the flight was
+		// forgotten. Re-check inside the singleflight callback so that race
+		// reuses the existing session instead of dialing a duplicate and
+		// overwriting the map entry.
+		if existing, ok := h.getSession(key); ok {
+			return existing, nil
+		}
 		return h.createUDPSession(ctx, clientAddr, ip, port, key, domain, payload)
 	})
 	if err != nil {
@@ -533,7 +554,21 @@ func (h *Handler) createUDPSession(ctx context.Context, clientAddr net.Addr, ip 
 	}
 	h.sessionCount.Add(1)
 	ActiveSessions.Add(1)
-	h.setSession(key, sess)
+	if existing := h.setSession(key, sess); existing != nil {
+		// Another creator won the slot between the singleflight re-check and
+		// publication (defensive; singleflight normally prevents this). Undo
+		// the reservation and discard the unused outbound without touching
+		// the existing session.
+		h.sessionCount.Add(-1)
+		ActiveSessions.Add(-1)
+		if sess.wd != nil {
+			sess.wd.Stop()
+		}
+		if ob := sess.snap.Load(); ob != nil && ob.conn != nil {
+			ob.conn.Close()
+		}
+		return existing, nil
+	}
 	route := "proxy"
 	switch {
 	case wd != nil:
@@ -725,7 +760,7 @@ func (h *Handler) pipeDownstream(sess *udpSession) {
 	defer func() {
 		sess.log.Debug("UDP session closed", "key", sess.key.String())
 		h.closeSession(sess)
-		h.deleteSession(sess.key)
+		h.deleteSession(sess.key, sess)
 	}()
 	bufPtr := udpBufPool.Get().(*[]byte)
 	buf := *bufPtr
@@ -865,7 +900,7 @@ func (h *Handler) writeRetry(sess *udpSession, out *udpOutbound, payload, fullDa
 // dropSession 关闭会话并把它从 sessions 表移除(写失败等会话级错误用)。
 func (h *Handler) dropSession(sess *udpSession) {
 	h.closeSession(sess)
-	h.deleteSession(sess.key)
+	h.deleteSession(sess.key, sess)
 }
 
 // intInList 报告 v 是否在 list 内(QUIC 端口白名单,量小线性扫)。

@@ -53,10 +53,11 @@ type Engine struct {
 	cancel          context.CancelFunc
 	stopOnce        sync.Once
 	adminServer     *admin.Server
+	reloadMu        sync.Mutex
 	reloadFn        func()
 	configPath      string
 	clientSem       chan struct{}
-	lanternProvider *lantern.Provider
+	lanternProvider atomic.Pointer[lantern.Provider]
 	subscriptionMgr *subscription.Manager
 	adblockMgr      *adblock.Manager
 	portalMgr       *portal.Manager
@@ -188,10 +189,10 @@ func New(cfg *config.Config, cfgDir string) (*Engine, error) {
 		TUNHandler:      tunHandler,
 		portalMgr:       portalMgr,
 		clientSem:       make(chan struct{}, maxConcurrentClients),
-		lanternProvider: lanternProvider,
 		subscriptionMgr: subMgr,
 		adblockMgr:      adblockMgr,
 	}
+	eng.lanternProvider.Store(lanternProvider)
 	eng.Config.Store(cfg)
 	eng.loadWarmStateFromDir(cfgDir)
 	return eng, nil
@@ -516,10 +517,11 @@ func (e *Engine) RemoveSubscriptionNodes(aliases []string) int {
 
 // RefreshLantern triggers on-demand fetching and testing of Lantern nodes.
 func (e *Engine) RefreshLantern(ctx context.Context) (int, error) {
-	if e.lanternProvider == nil {
+	lp := e.lanternProvider.Load()
+	if lp == nil {
 		return 0, fmt.Errorf("lantern provider is not running or disabled")
 	}
-	return e.lanternProvider.Refresh(ctx)
+	return lp.Refresh(ctx)
 }
 
 // LanternStatus reports the status of the Lantern provider.
@@ -532,8 +534,8 @@ func (e *Engine) LanternStatus() map[string]interface{} {
 			"node_count": 0,
 		}
 	}
-	if e.lanternProvider != nil {
-		return e.lanternProvider.Status()
+	if lp := e.lanternProvider.Load(); lp != nil {
+		return lp.Status()
 	}
 	return map[string]interface{}{
 		"enabled":    true,
@@ -615,8 +617,6 @@ func (e *Engine) handleClient(ctx context.Context, conn net.Conn) {
 		ll.Warn("handshake failed", "remote", remoteAddr, "error", err)
 		return
 	}
-	// Clear the handshake deadline; it does not affect the subsequent long-lived relay connection
-	conn.SetDeadline(time.Time{})
 
 	if authUser != "" && e.portalMgr != nil {
 		if e.portalMgr.IsQuotaExceeded(authUser) {
@@ -642,6 +642,9 @@ func (e *Engine) handleClient(ctx context.Context, conn net.Conn) {
 		}
 		return
 	}
+	// Clear the handshake/request deadline only after the SOCKS5 request has been
+	// read; it must not affect the subsequent long-lived relay connection.
+	conn.SetDeadline(time.Time{})
 	ll.Debug("request", "cmd", req.Command.String(), "dst", net.JoinHostPort(req.Host, strconv.Itoa(req.Port)))
 
 	switch req.Command {
@@ -963,6 +966,23 @@ func (e *Engine) handleUDPAssociate(ctx context.Context, conn net.Conn, clientIP
 		return
 	}
 
+	// The SOCKS5 TCP control connection defines the lifetime of this UDP
+	// association (RFC 1928): when the client closes it, tear the association
+	// down immediately instead of waiting for an idle timeout or context
+	// cancellation (which may never come when the timeout is disabled). The
+	// client sends no more data on this connection after the request, so a
+	// read that returns (EOF or error) means the association is over.
+	controlClosed := make(chan struct{})
+	safego.Go("engine.udpControlWatch", func() {
+		defer close(controlClosed)
+		var b [1]byte
+		for {
+			if _, err := conn.Read(b[:]); err != nil {
+				return
+			}
+		}
+	})
+
 	ll.Debug("UDP ASSOCIATE bound", "addr", localAddr, "client", clientIP, "bindHost", bindHost)
 
 	udpHandler := udp.NewHandler(e.Chnroute, e.Router, e.RuleEng,
@@ -1078,37 +1098,40 @@ func (e *Engine) handleUDPAssociate(ctx context.Context, conn net.Conn, clientIP
 	})
 
 	timeout := e.Config.Load().Listen.UDPAssociateIdleTimeout
-	if timeout > 0 {
-		idleTimeout := time.Duration(timeout) * time.Second
-		ticker := time.NewTicker(10 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				ll.Debug("TCP connection closed, stopping UDP session", "client", clientIP)
+	if timeout <= 0 {
+		timeout = 60
+	}
+	idleTimeout := time.Duration(timeout) * time.Second
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			ll.Debug("engine context canceled, stopping UDP session", "client", clientIP)
+			conn.Close()
+			udpConn.Close()
+			return
+		case <-controlClosed:
+			ll.Debug("TCP control connection closed, stopping UDP session", "client", clientIP)
+			conn.Close()
+			udpConn.Close()
+			return
+		case <-ticker.C:
+			if time.Since(time.Unix(lastActive.Load(), 0)) > idleTimeout {
+				if udpHandler.ActiveSessionCount() > 0 {
+					ll.Debug("UDP session idle but upstream active, keeping alive",
+						"activeSessions", udpHandler.ActiveSessionCount())
+					lastActive.Store(time.Now().Unix())
+					continue
+				}
+				ll.Debug("UDP ASSOCIATE idle timeout, closing",
+					"client", clientIP, "timeout", idleTimeout)
+				conn.Close()
 				udpConn.Close()
 				return
-			case <-ticker.C:
-				if time.Since(time.Unix(lastActive.Load(), 0)) > idleTimeout {
-					if udpHandler.ActiveSessionCount() > 0 {
-						ll.Debug("UDP session idle but upstream active, keeping alive",
-							"activeSessions", udpHandler.ActiveSessionCount())
-						lastActive.Store(time.Now().Unix())
-						continue
-					}
-					ll.Debug("UDP ASSOCIATE idle timeout, closing",
-						"client", clientIP, "timeout", idleTimeout)
-					conn.Close()
-					udpConn.Close()
-					return
-				}
 			}
 		}
 	}
-
-	<-ctx.Done()
-	ll.Debug("TCP connection closed, stopping UDP session", "client", clientIP)
-	udpConn.Close()
 }
 
 func (e *Engine) Stop() {
@@ -1157,9 +1180,9 @@ func (e *Engine) Stop() {
 			e.UpstreamMgr.Stop()
 			slog.Info("[Go-Engine] upstream manager stopped")
 		}
-		if e.lanternProvider != nil {
+		if lp := e.lanternProvider.Load(); lp != nil {
 			slog.Info("[Go-Engine] Stopping lantern provider...")
-			e.lanternProvider.Stop()
+			lp.Stop()
 			slog.Info("[Go-Engine] lantern provider stopped")
 		}
 		if e.subscriptionMgr != nil {
@@ -1205,6 +1228,9 @@ func (e *Engine) relayTCP(ctx context.Context, client, remote net.Conn, isProxy 
 // disk I/O or TOCTOU races, but is sequential rather than a single monolithic
 // multi-component atomic transaction; no rollback is claimed across components.
 func (e *Engine) ReloadConfig(newCfg *config.Config, cfgDir string) error {
+	e.reloadMu.Lock()
+	defer e.reloadMu.Unlock()
+
 	if err := newCfg.Validate(); err != nil {
 		return fmt.Errorf("config validation failed: %w", err)
 	}
@@ -1309,7 +1335,7 @@ func (e *Engine) ReloadConfig(newCfg *config.Config, cfgDir string) error {
 	}
 
 	if newCfg.Lantern.Enabled {
-		if e.lanternProvider == nil {
+		if e.lanternProvider.Load() == nil {
 			dataDir := newCfg.Lantern.DataDir
 			if dataDir == "" {
 				dataDir = cfgDir
@@ -1326,14 +1352,14 @@ func (e *Engine) ReloadConfig(newCfg *config.Config, cfgDir string) error {
 			if err != nil {
 				slog.Warn("failed to initialize lantern provider on reload", "error", err)
 			} else {
-				e.lanternProvider = lp
-				e.lanternProvider.Start()
+				e.lanternProvider.Store(lp)
+				lp.Start()
 			}
 		}
 	} else {
-		if e.lanternProvider != nil {
-			e.lanternProvider.Stop()
-			e.lanternProvider = nil
+		if lp := e.lanternProvider.Load(); lp != nil {
+			lp.Stop()
+			e.lanternProvider.Store(nil)
 		}
 	}
 
@@ -1371,6 +1397,9 @@ func shouldFilterAAAA(cfg *config.Config) bool {
 // ReloadACL reloads the ACL file currently configured in e.Config and terminates any
 // active connections matching newly added block rules.
 func (e *Engine) ReloadACL() error {
+	e.reloadMu.Lock()
+	defer e.reloadMu.Unlock()
+
 	cfg := e.Config.Load()
 	if cfg == nil || cfg.Routing.ACLFile == "" {
 		return errors.New("acl_file not configured")
@@ -1386,6 +1415,9 @@ func (e *Engine) ReloadACL() error {
 
 // ReloadChnroute reloads the chnroute CIDR file currently configured in e.Config.
 func (e *Engine) ReloadChnroute() error {
+	e.reloadMu.Lock()
+	defer e.reloadMu.Unlock()
+
 	cfg := e.Config.Load()
 	if cfg == nil || cfg.Routing.ChnrouteFile == "" {
 		return errors.New("chnroute_file not configured")

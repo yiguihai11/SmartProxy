@@ -238,7 +238,7 @@ func TestQUICFlowDead_StaleSession_AbortsSafely(t *testing.T) {
 	const ip, port, sni = "203.0.113.10", 443, "stale.com"
 
 	// 从 session 表移除
-	h.deleteSession(key)
+	h.deleteSession(key, sess)
 
 	h.quicFlowDead(sess, key, ip, port, sni, "timeout")
 
