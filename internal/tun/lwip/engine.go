@@ -94,6 +94,7 @@ type Engine struct {
 	cmdChan    chan any
 	udpCmdChan chan *udpSendReq
 	doneChan   chan struct{}
+	loopDone   chan struct{}
 	closeOnce  sync.Once
 	wg         sync.WaitGroup
 
@@ -120,6 +121,7 @@ func NewEngine(cfg Config) (*Engine, error) {
 		cmdChan:    make(chan any, 1024),
 		udpCmdChan: make(chan *udpSendReq, 512),
 		doneChan:   make(chan struct{}),
+		loopDone:   make(chan struct{}),
 		conns:      make(map[uint64]*Conn),
 		udpConns:   make(map[uint64]*PacketConn),
 	}

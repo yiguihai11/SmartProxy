@@ -36,6 +36,7 @@ import (
 	"smartproxy/internal/route"
 	"smartproxy/internal/rules"
 	"smartproxy/internal/safego"
+	"smartproxy/internal/singbox"
 	"smartproxy/internal/trace"
 	"smartproxy/internal/udp"
 
@@ -1875,6 +1876,13 @@ func (h *TUNHandler) Start(ctx context.Context, cfg config.TUNConfig) (singtun.T
 			return nil, nil, fmt.Errorf("install self-exclude rules: %w", err)
 		}
 		h.setSelectiveCleanup([]func(){cleanup})
+		// sing-box 出站的 default_mark 在重建 config 时读取 fwmark 状态,此时 Configure 刚生效,
+		// 立刻重建一次让已经建好的 outbound 实例带上 mark,避免首批流量回环。
+		rebuildCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := singbox.GlobalEngine().Rebuild(rebuildCtx); err != nil {
+			slog.Warn("failed to rebuild sing-box outbounds with fwmark", "error", err)
+		}
+		cancel()
 	}
 
 	stackType := cfg.Stack

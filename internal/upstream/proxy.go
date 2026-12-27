@@ -985,8 +985,22 @@ func (p *Proxy) socks5Connect(ctx context.Context, targetHost string, targetPort
 // rawUDPAssociate skips the SOCKS5 handshake and uses the upstream directly as a raw
 // UDP relay. It relies on a UDP relay on the upstream's UDP port that "does not check
 // the source and does not require ASSOCIATE" (e.g. shadowsocks-android's udp_only fallback instance), which forwards any frame carrying a SOCKS5 UDP header.
+func dialUpstreamUDP(ctx context.Context, raddr *net.UDPAddr) (*net.UDPConn, error) {
+	d := net.Dialer{Timeout: proxyDialTimeout, Control: fwmark.Control}
+	conn, err := d.DialContext(ctx, "udp", raddr.String())
+	if err != nil {
+		return nil, err
+	}
+	udpConn, ok := conn.(*net.UDPConn)
+	if !ok {
+		conn.Close()
+		return nil, fmt.Errorf("unexpected UDP conn type %T", conn)
+	}
+	return udpConn, nil
+}
+
 func (p *Proxy) rawUDPAssociate(ctx context.Context, raddr *net.UDPAddr) (*UDPProxyConn, error) {
-	udpConn, err := net.DialUDP("udp", nil, raddr)
+	udpConn, err := dialUpstreamUDP(ctx, raddr)
 	if err != nil {
 		return nil, err
 	}
@@ -1092,7 +1106,7 @@ func (p *Proxy) socks5UDPAssociate(ctx context.Context, targetHost string, targe
 		conn.Close()
 		return p.rawFallback(ctx, err)
 	}
-	udpConn, err := net.DialUDP("udp", nil, raddr)
+	udpConn, err := dialUpstreamUDP(ctx, raddr)
 	if err != nil {
 		trace.Log(ctx).Error("UDP ASSOCIATE dial failed", "proxy", p.Host, "bindAddr", raddr, "error", err)
 		conn.Close()

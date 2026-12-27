@@ -200,6 +200,18 @@ func (c *Conn) Write(b []byte) (int, error) {
 	deadline := c.writeDeadline
 	c.mu.Unlock()
 
+	var deadlineChan <-chan time.Time
+	if !deadline.IsZero() {
+		d := time.Until(deadline)
+		if d <= 0 {
+			// 过期 deadline 在入队前就返回,绝不能把 req 丢进 cmdChan 后再归还池。
+			return 0, os.ErrDeadlineExceeded
+		}
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		deadlineChan = timer.C
+	}
+
 	req := acquireWriteReq(c.id, b)
 
 	select {
@@ -212,18 +224,6 @@ func (c *Conn) Write(b []byte) (int, error) {
 		return 0, errConnectionClosed
 	}
 
-	var deadlineChan <-chan time.Time
-	if !deadline.IsZero() {
-		d := time.Until(deadline)
-		if d <= 0 {
-			releaseWriteReq(req)
-			return 0, os.ErrDeadlineExceeded
-		}
-		timer := time.NewTimer(d)
-		defer timer.Stop()
-		deadlineChan = timer.C
-	}
-
 	select {
 	case err := <-req.doneChan:
 		written := req.written
@@ -233,12 +233,63 @@ func (c *Conn) Write(b []byte) (int, error) {
 		}
 		return len(b), nil
 	case <-deadlineChan:
-		return req.written, os.ErrDeadlineExceeded
+		return c.settleWrite(req, os.ErrDeadlineExceeded)
 	case <-c.closeChan:
-		return req.written, errConnectionClosed
+		return c.settleWrite(req, errConnectionClosed)
 	case <-c.engine.doneChan:
-		return req.written, errConnectionClosed
+		return c.settleWrite(req, errConnectionClosed)
 	}
+}
+
+// cancelWriteReq 让 Engine owner goroutine 把 req 从 pendingWrites 摘除并 ack。
+// 返回 true 表示引擎已处理取消(此后不会再访问 req/buffer);false 表示引擎已退出
+// (loopDone 已关闭,cleanup 也跑完了,同样不会再访问 req/buffer)。
+func (e *Engine) cancelWriteReq(req *writeReq) bool {
+	cmd := &cancelWriteCmd{req: req, done: make(chan struct{})}
+	select {
+	case e.cmdChan <- cmd:
+	case <-e.loopDone:
+		return false
+	}
+	select {
+	case <-cmd.done:
+		return true
+	case <-e.loopDone:
+		return false
+	}
+}
+
+// settleWrite 处理写超时/连接关闭/引擎退出:先等引擎停止访问 req,再安全读取已写字节数
+// 并把 req 归还池。已经完成的结果优先返回;否则返回 fallback 错误。
+func (c *Conn) settleWrite(req *writeReq, fallback error) (int, error) {
+	select {
+	case err := <-req.doneChan:
+		written := req.written
+		releaseWriteReq(req)
+		if err != nil {
+			return written, err
+		}
+		return written, nil
+	default:
+	}
+	if c.engine.cancelWriteReq(req) {
+		select {
+		case err := <-req.doneChan:
+			written := req.written
+			releaseWriteReq(req)
+			if err != nil {
+				return written, err
+			}
+			return written, nil
+		default:
+			written := req.written
+			releaseWriteReq(req)
+			return written, fallback
+		}
+	}
+	written := req.written
+	releaseWriteReq(req)
+	return written, fallback
 }
 
 // SetLinger configures whether Close() should abort the connection with a TCP RST segment.

@@ -419,7 +419,7 @@ func (p *Proxy) ssUDPAssociate(ctx context.Context, targetHost string, targetPor
 	if err != nil {
 		return nil, err
 	}
-	udpConn, err := net.DialUDP("udp", nil, raddr)
+	udpConn, err := dialUpstreamUDP(ctx, raddr)
 	if err != nil {
 		return nil, err
 	}

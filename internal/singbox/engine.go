@@ -17,6 +17,7 @@ import (
 	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/option"
 	M "github.com/sagernet/sing/common/metadata"
+	"smartproxy/internal/fwmark"
 	"smartproxy/internal/netutil"
 )
 
@@ -207,6 +208,14 @@ func (e *Engine) rebuildLocked(ctx context.Context) error {
 			"level": "warn",
 		},
 		"outbounds": outboundList,
+	}
+
+	// Linux TUN 开启 output_mark 时给 sing-box 出站 socket 也打上 SO_MARK,
+	// 否则走 sing-box 的 TCP/UDP 流量会被自己的 nftables/ip rule 再次劫持回 TUN 形成回环。
+	if mark := fwmark.Mark(); fwmark.Enabled() && mark > 0 {
+		cfg["route"] = map[string]any{
+			"default_mark": uint32(mark),
+		}
 	}
 
 	if dnsServer != "" {

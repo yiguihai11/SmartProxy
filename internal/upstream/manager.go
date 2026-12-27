@@ -1191,9 +1191,9 @@ func (m *Manager) hedgedDialWithDelay(
 			}
 			select {
 			case results <- dialResult{conn: conn, proxy: proxy}:
-				if dialCtx.Err() != nil {
-					conn.Close()
-				}
+				// 赢家由主协程选定,落败连接由 defer 的 drain 统一关闭。这里不能再检查
+				// dialCtx.Err():主协程收到结果后返回并 cancel(),这条拨号即使就是赢家也
+				// 会看到 Err()!=nil,把它刚交出去的连接误关掉,造成偶发断连。
 			case <-dialCtx.Done():
 				// 另一个节点已经赢了,这条迟到的成功连接必须关掉,不能悬挂。
 				conn.Close()
@@ -1291,6 +1291,13 @@ func (m *Manager) peekOrderedProxiesFor(t transport) []*Proxy {
 func (m *Manager) orderedProxiesForInternal(t transport, peek bool) []*Proxy {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	return m.orderedProxiesForInternalLocked(t, peek)
+}
+
+// orderedProxiesForInternalLocked 与 orderedProxiesForInternal 相同,但调用方必须已经持有
+// m.mu 读锁。sync.RWMutex 的读锁不可重入:持有读锁时再 RLock,一旦有写者(配置重载、
+// 订阅刷新、切换策略)在两次 RLock 之间排队,就会和写者互相等待死锁。
+func (m *Manager) orderedProxiesForInternalLocked(t transport, peek bool) []*Proxy {
 	n := len(m.defaultProxies)
 	if n <= 1 {
 		return m.defaultProxies
@@ -2529,7 +2536,7 @@ func (m *Manager) ActiveNodeStatus() UpstreamActiveNodeStatus {
 
 	var v4Proxy *Proxy
 	if allowV4 {
-		orderedV4 := m.peekOrderedProxiesFor(transportV4TCP)
+		orderedV4 := m.orderedProxiesForInternalLocked(transportV4TCP, true)
 		for _, p := range orderedV4 {
 			if p.V4TCPAvailable() {
 				v4Proxy = p
@@ -2544,7 +2551,7 @@ func (m *Manager) ActiveNodeStatus() UpstreamActiveNodeStatus {
 
 	var v6Proxy *Proxy
 	if allowV6 {
-		orderedV6 := m.peekOrderedProxiesFor(transportV6TCP)
+		orderedV6 := m.orderedProxiesForInternalLocked(transportV6TCP, true)
 		for _, p := range orderedV6 {
 			if p.V6TCPAvailable() {
 				v6Proxy = p
@@ -2552,7 +2559,7 @@ func (m *Manager) ActiveNodeStatus() UpstreamActiveNodeStatus {
 			}
 		}
 		if v6Proxy == nil {
-			for _, p := range m.peekOrderedProxiesFor(transportV6UDP) {
+			for _, p := range m.orderedProxiesForInternalLocked(transportV6UDP, true) {
 				if p.V6UDPAvailable() {
 					v6Proxy = p
 					break

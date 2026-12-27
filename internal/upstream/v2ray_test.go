@@ -1,6 +1,7 @@
 package upstream
 
 import (
+	"bytes"
 	"encoding/base64"
 	"strings"
 	"testing"
@@ -185,5 +186,41 @@ func TestSSPluginKind(t *testing.T) {
 	p.Plugin = "no-such-plugin;x=y"
 	if _, err := p.ssPluginKind(); err == nil || !strings.Contains(err.Error(), "unsupported SIP003 plugin") {
 		t.Errorf("expected unsupported plugin error, got %v", err)
+	}
+}
+
+func TestReadV2rayFrame_RejectsShortMeta(t *testing.T) {
+	for _, metaLen := range []uint16{0, 1, 2, 3} {
+		buf := []byte{byte(metaLen >> 8), byte(metaLen)}
+		_, _, _, _, err := readV2rayFrame(bytes.NewReader(buf))
+		if err == nil {
+			t.Fatalf("metaLen=%d: expected error, got nil", metaLen)
+		}
+	}
+}
+
+func TestReadV2rayFrame_ValidFrames(t *testing.T) {
+	var wire bytes.Buffer
+	if err := writeV2rayFrame(&wire, 7, v2rayStatusKeepAlive, 0, "", 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeV2rayFrame(&wire, 7, v2rayStatusKeep, v2rayOptData, "", 0, []byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+
+	sid, status, opt, payload, err := readV2rayFrame(&wire)
+	if err != nil {
+		t.Fatalf("keepalive frame read failed: %v", err)
+	}
+	if sid != 7 || status != v2rayStatusKeepAlive || opt != 0 || payload != nil {
+		t.Fatalf("keepalive mismatch: sid=%d status=%d opt=%d payload=%q", sid, status, opt, payload)
+	}
+
+	sid, status, opt, payload, err = readV2rayFrame(&wire)
+	if err != nil {
+		t.Fatalf("data frame read failed: %v", err)
+	}
+	if sid != 7 || status != v2rayStatusKeep || opt != v2rayOptData || string(payload) != "hello" {
+		t.Fatalf("data mismatch: sid=%d status=%d opt=%d payload=%q", sid, status, opt, payload)
 	}
 }

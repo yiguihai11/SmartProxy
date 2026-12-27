@@ -3111,3 +3111,76 @@ func TestManager_ReloadMarksExistingUnverifiedNodes(t *testing.T) {
 		t.Fatal("reload with health checks on must demote an untested UDP circuit")
 	}
 }
+
+// TestManager_ActiveNodeStatus_ConcurrentWriterNoDeadlock 回归读锁重入死锁:
+// ActiveNodeStatus 持读锁期间又调用 peekOrderedProxiesFor 再次 RLock,碰到写者
+// (SetStrategy/配置重载/订阅刷新)排队会把读写两边都卡死。这里持续并发读写,
+// 只要 2 秒内没跑完就判定死锁。
+func TestManager_ActiveNodeStatus_ConcurrentWriterNoDeadlock(t *testing.T) {
+	m, err := NewManager(UpstreamConfig{
+		Strategy: "latency",
+		Proxies: []ProxyEntry{
+			{Alias: "node-1", URL: "socks5://127.0.0.1:1080"},
+			{Alias: "node-2", URL: "socks5://127.0.0.1:1081"},
+			{Alias: "node-3", URL: "socks5://127.0.0.1:1082"},
+		},
+		HealthCheck: config.HealthCheckConf{Enabled: false},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Stop()
+
+	for _, p := range m.defaultProxies {
+		p.health.mu.Lock()
+		p.health.state = StateClosed
+		p.health.latency = 50 * time.Millisecond
+		p.health.mu.Unlock()
+	}
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_ = m.ActiveNodeStatus()
+				}
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				// 模拟配置重载/订阅刷新/切换策略的写者。
+				m.mu.Lock()
+				m.mu.Unlock()
+				time.Sleep(100 * time.Microsecond)
+			}
+		}
+	}()
+
+	finished := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(finished)
+	}()
+
+	time.Sleep(300 * time.Millisecond)
+	close(stop)
+	select {
+	case <-finished:
+	case <-time.After(3 * time.Second):
+		t.Fatal("ActiveNodeStatus deadlocked with concurrent writer (reentrant RLock)")
+	}
+}

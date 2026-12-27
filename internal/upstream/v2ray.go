@@ -382,7 +382,9 @@ func readV2rayFrame(r io.Reader) (sessionID uint16, status byte, opt byte, paylo
 		return 0, 0, 0, nil, err
 	}
 	metaLen := binary.BigEndian.Uint16(lenBuf[:])
-	if metaLen > 512 {
+	// meta 至少包含 sessionID(2B)+status(1B)+option(1B),短于 4 字节直接判非法,
+	// 否则下面的 meta[0:2]/meta[2]/meta[3] 会越界 panic。
+	if metaLen < 4 || metaLen > 512 {
 		return 0, 0, 0, nil, fmt.Errorf("v2ray mux: invalid meta len %d", metaLen)
 	}
 	meta := make([]byte, metaLen)

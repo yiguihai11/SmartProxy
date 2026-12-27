@@ -40,8 +40,16 @@ type closeUDPCmd struct {
 	connID uint64
 }
 
+type cancelWriteCmd struct {
+	req  *writeReq
+	done chan struct{}
+}
+
 func (e *Engine) loop() {
 	defer e.wg.Done()
+	// loopDone 必须等 cleanup defer 把 pendingWrites 都通知完、sp_lwip_destroy 跑完再关,
+	// Conn.Write 的取消路径靠它确认引擎不会再碰 req/buffer。
+	defer close(e.loopDone)
 	defer func() {
 		unregisterEngine(e.id)
 		for _, conn := range e.conns {
@@ -205,7 +213,25 @@ func (e *Engine) handleCmd(cmd any) {
 		e.handleUDPSend(v)
 	case *closeUDPCmd:
 		e.handleUDPClose(v.connID)
+	case *cancelWriteCmd:
+		e.handleCancelWrite(v)
 	}
+}
+
+// handleCancelWrite 把已超时/已关闭的写请求从该连接的 pendingWrites 队列摘掉。
+// 如果请求已经在处理完成前投递了 doneChan,这里找不到它,直接 ack 即可。
+func (e *Engine) handleCancelWrite(cmd *cancelWriteCmd) {
+	if conn := e.conns[cmd.req.connID]; conn != nil {
+		for i, req := range conn.pendingWrites {
+			if req == cmd.req {
+				copy(conn.pendingWrites[i:], conn.pendingWrites[i+1:])
+				conn.pendingWrites[len(conn.pendingWrites)-1] = nil
+				conn.pendingWrites = conn.pendingWrites[:len(conn.pendingWrites)-1]
+				break
+			}
+		}
+	}
+	close(cmd.done)
 }
 
 func (e *Engine) handleWriteReq(req *writeReq) {

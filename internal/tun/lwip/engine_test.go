@@ -599,6 +599,130 @@ func TestEngine_TCP_Backpressure(t *testing.T) {
 	}
 }
 
+// TestEngine_TCP_WriteTimeout_CancelsQueuedData 回归写超时后请求仍残留在
+// pendingWrites 的问题:超时返回后调用方会复用/释放缓冲区,旧实现里引擎随后
+// 仍会把这部分数据写给 lwIP,导致线上发出错误数据。测试先写一大段数据撑满
+// 发送缓冲触发超时,再清 deadline 写第二段,断言超时前未被 lwIP 接收的旧数据
+// 绝不会出现在后续 TCP 流里。
+func TestEngine_TCP_WriteTimeout_CancelsQueuedData(t *testing.T) {
+	outPkts := make(chan []byte, 1024)
+	connChan := make(chan net.Conn, 1)
+
+	cfg := Config{
+		OutputFn: func(packet []byte) {
+			p := make([]byte, len(packet))
+			copy(p, packet)
+			outPkts <- p
+		},
+		TCPHandler: func(conn net.Conn) {
+			connChan <- conn
+		},
+	}
+
+	engine, err := NewEngine(cfg)
+	if err != nil {
+		t.Fatalf("NewEngine failed: %v", err)
+	}
+	defer engine.Close()
+
+	clientIP := net.IPv4(10, 0, 0, 2)
+	targetIP := net.IPv4(4, 4, 4, 4)
+	clientPort := uint16(55556)
+	targetPort := uint16(9001)
+
+	syn := buildIPv4TCP(clientIP, targetIP, clientPort, targetPort, 10000, 0, 0x02, nil)
+	_ = engine.Input(syn)
+	synAck := <-outPkts
+	synAckSeq := binary.BigEndian.Uint32(synAck[24:28])
+	ack := buildIPv4TCP(clientIP, targetIP, clientPort, targetPort, 10001, synAckSeq+1, 0x10, nil)
+	_ = engine.Input(ack)
+
+	conn := <-connChan
+	defer conn.Close()
+
+	// TCP_SND_BUF 为 384*MSS(~560KB),payload 必须超过它才能让 Write 卡在背压上。
+	first := make([]byte, 1024*1024)
+	for i := range first {
+		first[i] = 0xA5
+	}
+	if err := conn.SetWriteDeadline(time.Now().Add(50 * time.Millisecond)); err != nil {
+		t.Fatalf("SetWriteDeadline failed: %v", err)
+	}
+	n, werr := conn.Write(first)
+	if werr == nil {
+		t.Fatal("expected write timeout for oversized payload")
+	}
+	if !errors.Is(werr, os.ErrDeadlineExceeded) {
+		t.Fatalf("expected deadline exceeded, got %v", werr)
+	}
+	if n < 0 || n >= len(first) {
+		t.Fatalf("expected partial write count, got n=%d len=%d", n, len(first))
+	}
+
+	acceptedEnd := synAckSeq + 1 + uint32(n)
+	if err := conn.SetWriteDeadline(time.Time{}); err != nil {
+		t.Fatalf("clear write deadline failed: %v", err)
+	}
+
+	second := []byte("SECOND-PAYLOAD-AFTER-TIMEOUT-0123456789")
+	type writeResult struct {
+		n   int
+		err error
+	}
+	write2 := make(chan writeResult, 1)
+	go func() {
+		wn, werr := conn.Write(second)
+		write2 <- writeResult{n: wn, err: werr}
+	}()
+
+	clientSeq := uint32(10001)
+	secondSeen := make([]bool, len(second))
+	secondCount := 0
+	write2Done := false
+	timeout := time.After(5 * time.Second)
+
+	for !(write2Done && secondCount == len(second)) {
+		select {
+		case r := <-write2:
+			write2Done = true
+			if r.err != nil {
+				t.Fatalf("second Write error: %v", r.err)
+			}
+			if r.n != len(second) {
+				t.Fatalf("second Write short: n=%d want %d", r.n, len(second))
+			}
+		case pkt := <-outPkts:
+			if len(pkt) < 40 {
+				continue
+			}
+			dataOffset := int((pkt[32] >> 4) * 4)
+			payloadLen := len(pkt) - 20 - dataOffset
+			if payloadLen <= 0 {
+				continue
+			}
+			seq := binary.BigEndian.Uint32(pkt[24:28])
+			payload := pkt[20+dataOffset:]
+			for i := 0; i < payloadLen; i++ {
+				s := seq + uint32(i)
+				if s < acceptedEnd {
+					continue
+				}
+				off := int(s - acceptedEnd)
+				if off < 0 || off >= len(second) || payload[i] != second[off] {
+					t.Fatalf("stale or wrong byte after timed-out write: seq=%d byte=%#x acceptedEnd=%d", s, payload[i], acceptedEnd)
+				}
+				if !secondSeen[off] {
+					secondSeen[off] = true
+					secondCount++
+				}
+			}
+			_ = engine.Input(buildIPv4TCP(clientIP, targetIP, clientPort, targetPort, clientSeq, seq+uint32(payloadLen), 0x10, nil))
+		case <-timeout:
+			t.Fatalf("timeout: write2Done=%v second bytes=%d/%d", write2Done, secondCount, len(second))
+		}
+	}
+}
+
 func TestEngine_UDP_Echo(t *testing.T) {
 	outPkts := make(chan []byte, 32)
 	udpChan := make(chan *PacketConn, 1)
